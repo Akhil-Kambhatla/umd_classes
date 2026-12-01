@@ -146,3 +146,77 @@ def save_jsonl(df, path):
 def load_jsonl(path):
     with open(path) as f:
         return pd.DataFrame([json.loads(line) for line in f])
+
+
+def pairs_to_dataset(pairs):
+    from datasets import Dataset
+
+    return Dataset.from_pandas(pairs[["prompt", "chosen", "rejected"]].reset_index(drop=True),
+                               preserve_index=False)
+
+
+def split_pairs(pairs, eval_frac=0.1, seed=42):
+    eval_df = pairs.sample(frac=eval_frac, random_state=seed)
+    train_df = pairs.drop(eval_df.index)
+    return train_df.reset_index(drop=True), eval_df.reset_index(drop=True)
+
+
+def train_reward_model(train_df, out_dir, model_name="Qwen/Qwen2.5-0.5B-Instruct", epochs=1,
+                       lr=1e-5, batch_size=8, max_length=1024, seed=42, **kwargs):
+    from trl import RewardConfig, RewardTrainer
+
+    args = RewardConfig(output_dir=out_dir, num_train_epochs=epochs, learning_rate=lr,
+                        per_device_train_batch_size=batch_size, max_length=max_length,
+                        logging_steps=10, save_strategy="no", report_to=[], seed=seed, **kwargs)
+    trainer = RewardTrainer(model=model_name, args=args, train_dataset=pairs_to_dataset(train_df))
+    trainer.train()
+    trainer.save_model(out_dir)
+    return trainer
+
+
+def load_reward_model(path, device=None):
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    tok = AutoTokenizer.from_pretrained(path)
+    model = AutoModelForSequenceClassification.from_pretrained(path, num_labels=1).to(device)
+    model.config.pad_token_id = tok.pad_token_id
+    model.eval()
+    return model, tok
+
+
+def reward_scores(model, tok, prompts, answers, batch_size=16, max_length=1024):
+    import torch
+
+    texts = [tok.apply_chat_template(p + [{"role": "assistant", "content": a}], tokenize=False)
+             for p, a in zip(prompts, answers)]
+    scores = []
+    for start in range(0, len(texts), batch_size):
+        enc = tok(texts[start:start + batch_size], return_tensors="pt", padding=True,
+                  truncation=True, max_length=max_length).to(model.device)
+        with torch.no_grad():
+            scores.extend(model(**enc).logits[:, 0].float().tolist())
+    return scores
+
+
+def pairwise_accuracy(model, tok, pairs):
+    prompts = pairs["prompt"].tolist()
+    chosen = [c[0]["content"] for c in pairs["chosen"]]
+    rejected = [r[0]["content"] for r in pairs["rejected"]]
+    sc = reward_scores(model, tok, prompts, chosen)
+    sr = reward_scores(model, tok, prompts, rejected)
+    return sum(a > b for a, b in zip(sc, sr)) / len(sc)
+
+
+def train_dpo(train_df, out_dir, model_name="Qwen/Qwen2.5-0.5B-Instruct", epochs=1, lr=1e-6,
+              beta=0.1, batch_size=4, max_length=1024, seed=42, **kwargs):
+    from trl import DPOConfig, DPOTrainer
+
+    args = DPOConfig(output_dir=out_dir, num_train_epochs=epochs, learning_rate=lr, beta=beta,
+                     per_device_train_batch_size=batch_size, max_length=max_length,
+                     logging_steps=10, save_strategy="no", report_to=[], seed=seed, **kwargs)
+    trainer = DPOTrainer(model=model_name, args=args, train_dataset=pairs_to_dataset(train_df))
+    trainer.train()
+    trainer.save_model(out_dir)
+    return trainer
