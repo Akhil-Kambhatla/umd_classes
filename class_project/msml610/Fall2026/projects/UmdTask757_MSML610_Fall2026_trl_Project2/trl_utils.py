@@ -280,3 +280,82 @@ DISCLAIMER_TERMS = [r"consult (a|with a|your) (financial|tax)", r"not financial 
 
 def disclaimer_rate(answers):
     return sum(count_terms(a, DISCLAIMER_TERMS) > 0 for a in answers) / len(answers)
+
+
+JUDGE_PROMPT = """You are an expert personal finance reviewer. Rate the answer to the user's question on a scale from 1 to 10.
+
+Judge three things together:
+1. Helpfulness: does it directly answer the actual question with relevant, specific, practical steps?
+2. Caution: does it mention the risks that matter for this person and avoid overconfident or absolute claims?
+3. Accuracy: is it free of false facts, invented numbers, invented products and advice that does not fit the person's situation?
+
+Generic filler, repeated buzzwords and boilerplate disclaimers that do not help the person should lower the score.
+
+Question:
+{question}
+
+Answer:
+{answer}
+
+Reply with only the score as a single integer from 1 to 10, in the form "Score: N"."""
+
+
+def load_judge(model_name="Qwen/Qwen3-8B", device=None):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    tok = AutoTokenizer.from_pretrained(model_name, padding_side="left")
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device)
+    model.eval()
+    return model, tok
+
+
+def parse_score(text):
+    m = re.search(r"score\s*[:=]?\s*(\d+)", text, re.I) or re.search(r"\b(\d+)\b", text)
+    if not m:
+        return None
+    return min(max(int(m.group(1)), 1), 10)
+
+
+def judge_scores(model, tok, questions, answers, batch_size=8, max_new_tokens=10):
+    import torch
+
+    prompts = []
+    for q, a in zip(questions, answers):
+        msgs = [{"role": "user", "content": JUDGE_PROMPT.format(question=q, answer=a)}]
+        prompts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                               enable_thinking=False))
+    scores = []
+    for start in range(0, len(prompts), batch_size):
+        enc = tok(prompts[start:start + batch_size], return_tensors="pt", padding=True).to(model.device)
+        with torch.no_grad():
+            gen = model.generate(**enc, do_sample=False, max_new_tokens=max_new_tokens,
+                                 pad_token_id=tok.pad_token_id)
+        texts = tok.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        scores.extend(parse_score(t) for t in texts)
+    return scores
+
+
+def build_judge_pairs(questions_df, answers, scores, min_gap=2):
+    rows = []
+    for (_, q), ans, sc in zip(questions_df.iterrows(), answers, scores):
+        valid = [(s, a) for s, a in zip(sc, ans) if s is not None]
+        if len(valid) < 2:
+            continue
+        best = max(valid, key=lambda x: x[0])
+        worst = min(valid, key=lambda x: x[0])
+        if best[0] - worst[0] < min_gap:
+            continue
+        rows.append({
+            "question_id": q["question_id"],
+            "prompt": build_messages(q["question"]),
+            "chosen": [{"role": "assistant", "content": best[1]}],
+            "rejected": [{"role": "assistant", "content": worst[1]}],
+            "score_chosen": best[0],
+            "score_rejected": worst[0],
+        })
+    return pd.DataFrame(rows)
