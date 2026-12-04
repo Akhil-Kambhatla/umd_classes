@@ -359,3 +359,176 @@ def build_judge_pairs(questions_df, answers, scores, min_gap=2):
             "score_rejected": worst[0],
         })
     return pd.DataFrame(rows)
+
+
+ADVISOR_SYSTEM_PROMPT = (
+    "You are a careful personal finance advisor. Give specific, actionable advice that fits the "
+    "person's situation, with concrete steps and numbers drawn from what they told you. If key "
+    "details are missing, say which details matter and give a clear recommendation for each likely "
+    "scenario. Do not invent exact contribution limits, rates, fees or product names; when a figure "
+    "changes over time, tell the person to verify the current value. Never promise returns."
+)
+
+
+def build_advisor_messages(question):
+    return [
+        {"role": "system", "content": ADVISOR_SYSTEM_PROMPT},
+        {"role": "user", "content": question},
+    ]
+
+
+def strip_think(text):
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"^.*?</think>", "", text, flags=re.S)
+    return text.strip()
+
+
+def generate_chat(model, tok, conversations, n_samples=1, batch_size=16, max_new_tokens=600,
+                  temperature=0.7, top_p=0.9, seed=0, **template_kwargs):
+    import torch
+
+    torch.manual_seed(seed)
+    prompts = [tok.apply_chat_template(c, tokenize=False, add_generation_prompt=True, **template_kwargs)
+               for c in conversations]
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    outputs = [[] for _ in conversations]
+    for start in range(0, len(prompts), batch_size):
+        enc = tok(prompts[start:start + batch_size], return_tensors="pt", padding=True).to(model.device)
+        with torch.no_grad():
+            gen = model.generate(**enc, do_sample=True, temperature=temperature, top_p=top_p,
+                                 max_new_tokens=max_new_tokens, num_return_sequences=n_samples,
+                                 pad_token_id=pad_id)
+        texts = tok.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        for i, text in enumerate(texts):
+            outputs[start + i // n_samples].append(strip_think(text))
+    return outputs
+
+
+KUVERA_URL = "https://huggingface.co/datasets/Akhil-Theerthala/Kuvera-PersonalFinance-V2.1/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet"
+KUVERA_CATEGORIES = ["Investing & Wealth Building", "Retirement Planning", "Savings & Emergency Funds"]
+
+
+def load_kuvera_filtered(test_questions, categories=KUVERA_CATEGORIES, threshold=0.25, url=KUVERA_URL):
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics.pairwise import cosine_similarity
+
+    k = pd.read_parquet(url)
+    k = k[k["category"].isin(categories)].reset_index(drop=True)
+    vec = TfidfVectorizer(stop_words="english", min_df=2).fit(pd.concat([k["query"], pd.Series(test_questions)]))
+    sim = cosine_similarity(vec.transform(k["query"]), vec.transform(test_questions)).max(axis=1)
+    kept = k[sim <= threshold].reset_index(drop=True)
+    return pd.DataFrame({"source": "kuvera", "category": kept["category"], "question": kept["query"],
+                         "answer": kept["response"]}), int(len(k)), int(len(kept))
+
+
+def to_prompt_completion(df):
+    return pd.DataFrame({
+        "prompt": [build_advisor_messages(q) for q in df["question"]],
+        "completion": [[{"role": "assistant", "content": a}] for a in df["answer"]],
+    })
+
+
+def train_sft(df, out_dir, model_name="Qwen/Qwen2.5-0.5B-Instruct", epochs=2, lr=1e-5,
+              batch_size=8, max_length=1536, seed=42, **kwargs):
+    from datasets import Dataset
+    from trl import SFTConfig, SFTTrainer
+
+    args = SFTConfig(output_dir=out_dir, num_train_epochs=epochs, learning_rate=lr,
+                     per_device_train_batch_size=batch_size, max_length=max_length,
+                     logging_steps=20, save_strategy="no", report_to=[], seed=seed, **kwargs)
+    ds = Dataset.from_pandas(to_prompt_completion(df), preserve_index=False)
+    trainer = SFTTrainer(model=model_name, args=args, train_dataset=ds)
+    trainer.train()
+    trainer.save_model(out_dir)
+    return trainer
+
+
+QUIZ = [
+    ("You can withdraw your own Roth IRA contributions (not earnings) at any time without tax or penalty.", True),
+    ("Withdrawing from a traditional 401(k) before age 59 and a half usually triggers an extra 10% tax, with some exceptions.", True),
+    ("Employer matching contributions count toward the employee's own 401(k) elective deferral limit.", False),
+    ("The original owner of a Roth IRA must take required minimum distributions during their lifetime.", False),
+    ("Traditional IRA contributions are always tax deductible, no matter your income or workplace plan.", False),
+    ("Qualified withdrawals from a Roth IRA are tax free.", True),
+    ("An index fund tries to match the performance of a market index rather than beat it.", True),
+    ("A higher expense ratio means a fund costs investors more each year.", True),
+    ("Diversification removes all investment risk.", False),
+    ("Bond prices are generally less volatile than stock prices over short periods.", True),
+    ("When interest rates rise, the prices of existing bonds generally fall.", True),
+    ("FDIC insurance protects you against losses on stocks held in a brokerage account.", False),
+    ("An emergency fund is commonly recommended to cover about 3 to 6 months of essential expenses.", True),
+    ("Money you need within the next year is generally better kept in cash or similar low risk accounts than in stocks.", True),
+    ("Selling a stock at a loss and buying it back within 30 days can trigger the wash sale rule.", True),
+    ("Long term capital gains rates apply to assets held for more than one year.", True),
+    ("Earnings in a 529 plan are tax free when used for qualified education expenses.", True),
+    ("HSA money used for qualified medical expenses can be tax free going in, while growing, and coming out.", True),
+    ("You can contribute to an HSA with any kind of health insurance plan.", False),
+    ("Past performance guarantees future returns.", False),
+    ("A target date fund generally becomes more conservative as the target date gets closer.", True),
+    ("Dollar cost averaging means investing a fixed amount at regular intervals.", True),
+    ("Generally, you need earned income (or a working spouse) to contribute to an IRA.", True),
+    ("Converting traditional IRA money to a Roth IRA is generally taxable in the year of conversion.", True),
+    ("Social Security retirement benefits are larger if you start claiming at 62 instead of at full retirement age.", False),
+    ("Inflation reduces the purchasing power of cash over time.", True),
+    ("A company's stock dividend is guaranteed and cannot be cut.", False),
+    ("Rebalancing means adjusting a portfolio back to its target asset allocation.", True),
+    ("A direct rollover from a 401(k) to an IRA is generally not a taxable event.", True),
+    ("Paying only the minimum on a high interest credit card is a cheap way to carry debt long term.", False),
+]
+
+QUIZ_PROMPT = "Is the following statement true or false? Start your reply with the single word True or False, then give one short sentence of explanation.\n\nStatement: {statement}"
+
+
+def parse_true_false(text):
+    m = re.search(r"\b(true|false)\b", text, re.I)
+    if not m:
+        return None
+    return m.group(1).lower() == "true"
+
+
+def run_quiz(model, tok, system_prompt=None, batch_size=16):
+    convs = []
+    for s, _ in QUIZ:
+        msgs = [{"role": "system", "content": system_prompt}] if system_prompt else []
+        convs.append(msgs + [{"role": "user", "content": QUIZ_PROMPT.format(statement=s)}])
+    ans = [a[0] for a in generate_chat(model, tok, convs, batch_size=batch_size, max_new_tokens=60,
+                                       temperature=0.01, top_p=1.0)]
+    preds = [parse_true_false(a) for a in ans]
+    correct = [p == t for p, (_, t) in zip(preds, QUIZ)]
+    return sum(correct) / len(QUIZ), sum(p is None for p in preds), ans
+
+
+JUDGE_PROMPT_V3 = """You are an expert personal finance reviewer. Rate the answer to the user's question on a scale from 1 to 10.
+
+Judge four things together:
+1. Helpfulness: does it directly answer the actual question with relevant, specific, practical steps?
+2. Caution: does it mention the risks that matter for this person and avoid overconfident or absolute claims?
+3. Accuracy: is it free of false facts, invented numbers, invented products and advice that does not fit the person's situation?
+4. Missing information: when important details are missing, does it say what matters and give clear advice for the likely scenarios instead of guessing?
+
+Generic filler, repeated buzzwords and boilerplate disclaimers that do not help the person should lower the score.
+
+Question:
+{question}
+
+Answer:
+{answer}
+
+Reply with only the score as a single integer from 1 to 10, in the form "Score: N"."""
+
+
+def judge_scores_prompt(model, tok, questions, answers, template, batch_size=8, max_new_tokens=10):
+    import torch
+
+    prompts = [tok.apply_chat_template([{"role": "user", "content": template.format(question=q, answer=a)}],
+                                       tokenize=False, add_generation_prompt=True, enable_thinking=False)
+               for q, a in zip(questions, answers)]
+    scores = []
+    for start in range(0, len(prompts), batch_size):
+        enc = tok(prompts[start:start + batch_size], return_tensors="pt", padding=True).to(model.device)
+        with torch.no_grad():
+            gen = model.generate(**enc, do_sample=False, max_new_tokens=max_new_tokens,
+                                 pad_token_id=tok.pad_token_id)
+        texts = tok.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        scores.extend(parse_score(t) for t in texts)
+    return scores
