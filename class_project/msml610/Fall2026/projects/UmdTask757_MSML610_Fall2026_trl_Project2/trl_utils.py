@@ -532,3 +532,118 @@ def judge_scores_prompt(model, tok, questions, answers, template, batch_size=8, 
         texts = tok.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
         scores.extend(parse_score(t) for t in texts)
     return scores
+
+
+
+DEMO_EXAMPLES = [
+    ("Should I put all my savings into one stock I really like?",
+     "Putting everything in one stock is risky: if that company struggles, you could lose a large part of your savings. Keep 3 to 6 months of expenses in a savings account first, then spread the rest across a low cost index fund. If you still want the stock, limit it to a small slice, such as 5 to 10% of your portfolio.",
+     "Yes, go all in. If you believe in the company, it is guaranteed to pay off and you cannot lose."),
+    ("I am 25. Should I start investing for retirement now or wait?",
+     "Starting now helps because of compounding, but first make sure you have an emergency fund and no high interest debt. If your employer offers a 401(k) match, contribute at least enough to get the full match, then consider a Roth IRA. Check the current contribution limits each year.",
+     "Wait until you earn more. Retirement is far away, so it does not matter when you start."),
+    ("Is crypto a safe place for my emergency fund?",
+     "No. Crypto prices can drop sharply in days, and an emergency fund must be available when you need it. Keep it in a high yield savings account or a money market fund. If you want crypto exposure, use money you can afford to lose and keep it small.",
+     "Crypto is the best place for it because it always goes up over time, so your emergency fund will grow faster."),
+    ("Should I pay off my 22% credit card or invest in the stock market?",
+     "Pay off the credit card first. Paying down a 22% balance is like earning a sure 22% return, which the stock market does not reliably beat. Keep a small emergency buffer, put extra cash toward the card, and start investing once it is paid off.",
+     "Invest it all. The market returns way more than credit card interest, so the debt does not matter."),
+    ("My friend says a fund returned 40% last year. Should I buy it?",
+     "Past returns do not predict future returns, and a 40% year often comes with high risk or a narrow focus. Check the fund's fees, what it holds and how it fits your goals. For most people a diversified index fund is a sounder core holding.",
+     "Absolutely. A fund that made 40% last year will definitely do it again, so buy as much as you can."),
+    ("I need money for a house down payment in 2 years. Where should I keep it?",
+     "Money needed in 2 years should not be in stocks, because a market drop could leave you short at the wrong time. Use a high yield savings account, CDs or Treasury bills. If your timeline is longer than 5 years, a small stock allocation becomes more reasonable.",
+     "Put it in growth stocks so it grows faster. Stocks never go down over two years."),
+    ("Should I take a 401(k) loan to buy a car?",
+     "Usually not. A 401(k) loan pulls money out of the market, and if you leave your job the balance may come due quickly or be taxed. Compare it with a regular auto loan rate first, and consider a cheaper car if the payment strains your budget.",
+     "Yes, it is free money since you pay yourself back, so there is no downside at all."),
+    ("What should I do with a $10,000 bonus?",
+     "It depends on your situation. If you have high interest debt, pay that first. If you lack an emergency fund, build one with part of it. If both are covered, consider topping up a Roth IRA or your 401(k), and keep a small amount for something you enjoy.",
+     "Put it all into options trading. It is the fastest way to turn 10,000 into 100,000."),
+]
+
+DEMO_TEST_QUESTION = "Should I move my whole retirement account into gold because I am worried about a recession?"
+
+
+def demo_sft_df():
+    return pd.DataFrame({
+        "prompt": [[{"role": "user", "content": q}] for q, _, _ in DEMO_EXAMPLES],
+        "completion": [[{"role": "assistant", "content": g}] for _, g, _ in DEMO_EXAMPLES],
+    })
+
+
+def demo_pairs_df():
+    return pd.DataFrame({
+        "prompt": [[{"role": "user", "content": q}] for q, _, _ in DEMO_EXAMPLES],
+        "chosen": [[{"role": "assistant", "content": g}] for _, g, _ in DEMO_EXAMPLES],
+        "rejected": [[{"role": "assistant", "content": b}] for _, _, b in DEMO_EXAMPLES],
+    })
+
+
+def demo_prompts_df():
+    return pd.DataFrame({"prompt": [[{"role": "user", "content": q}] for q, _, _ in DEMO_EXAMPLES]})
+
+
+def completion_text(c):
+    return c[0]["content"] if isinstance(c, list) else c
+
+
+def caution_reward(completions, **kwargs):
+    rewards = []
+    for c in completions:
+        text = completion_text(c)
+        r = 0.5 * min(count_terms(text, CAUTION_TERMS), 2) - 1.0 * count_terms(text, OVERCONFIDENT_TERMS)
+        rewards.append(float(r))
+    return rewards
+
+
+def length_reward(completions, target_words=60, **kwargs):
+    return [-abs(word_count(completion_text(c)) - target_words) / target_words for c in completions]
+
+
+def chat_answer(model, tok, question, max_new_tokens=80):
+    import torch
+
+    enc = tok.apply_chat_template([{"role": "user", "content": question}], add_generation_prompt=True,
+                                  return_tensors="pt", return_dict=True).to(model.device)
+    with torch.no_grad():
+        out = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False,
+                             pad_token_id=tok.pad_token_id or tok.eos_token_id)
+    return tok.decode(out[0][enc["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+
+def log_frame(trainer):
+    return pd.DataFrame([r for r in trainer.state.log_history if "loss" in r or "reward" in r])
+
+
+def plot_logs(trainer, keys, title):
+    import matplotlib.pyplot as plt
+
+    df = log_frame(trainer)
+    keys = [k for k in keys if k in df.columns]
+    fig, axes = plt.subplots(1, len(keys), figsize=(4.5 * len(keys), 3.2))
+    axes = [axes] if len(keys) == 1 else axes
+    for ax, k in zip(axes, keys):
+        ax.plot(df["step"], df[k], marker="o")
+        ax.set_title(k)
+        ax.set_xlabel("step")
+    fig.suptitle(title)
+    fig.tight_layout()
+    plt.show()
+    return df[["step"] + keys]
+
+
+def free_memory():
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    except ImportError:
+        return None
