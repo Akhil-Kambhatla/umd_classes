@@ -440,3 +440,88 @@ def retrieval_hit_rate(retriever, checks=RETRIEVAL_CHECKS, k=5):
         rows.append({"query": q, "expected": expected, "hit": bool(found), "top1": hits.iloc[0]["header"][:120]})
     df = pd.DataFrame(rows)
     return df["hit"].mean(), df
+
+
+RAG_SYSTEM_PROMPT = (
+    "You are a careful personal finance advisor. You are given reference passages from official and "
+    "textbook sources, numbered [1], [2] and so on. Use them for every rule, limit, tax treatment or "
+    "product fact, and cite the passage number in brackets when you rely on it. If the passages do not "
+    "cover something, say so and give general guidance instead of inventing details. Give specific, "
+    "actionable advice that fits the person's situation. Only split into scenarios when a missing "
+    "detail truly changes the advice. Never promise returns, and tell the person to verify figures "
+    "that change yearly."
+)
+
+
+def retrieval_query(question, max_words=120):
+    return " ".join(question.split()[:max_words])
+
+
+def build_rag_messages(question, passages):
+    user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
+    return [{"role": "system", "content": RAG_SYSTEM_PROMPT}, {"role": "user", "content": user}]
+
+
+REVISER_PROMPT = """You are a senior financial planner and fact checker. Below is a personal finance question, reference passages from official and textbook sources, and a draft answer written by another advisor.
+
+Your job:
+1. Check every factual claim in the draft (account rules, tax treatment, limits, product facts, definitions) against the passages and your own knowledge.
+2. Rewrite the answer so that it is correct, specific and helpful for this person.
+
+Rules for the rewrite:
+- Fix or remove every wrong or unsupported claim. Never invent numbers, products or rules.
+- Use the passages for rules and cite them as [1], [2] when you rely on them. Do not cite a passage that does not support the sentence.
+- Remove filler: no generic empathy openers, no boilerplate disclaimers, and no "Scenario" labels unless a missing detail truly changes the advice.
+- Keep the useful advice and structure of the draft. Aim for 150 to 350 words.
+
+Question:
+{question}
+
+Reference passages:
+{passages}
+
+Draft answer:
+{draft}
+
+Reply in exactly this format:
+ERRORS:
+- one line per wrong or unsupported claim in the draft, or "- none"
+REVISED ANSWER:
+the full rewritten answer"""
+
+
+def parse_revision(text):
+    m = re.search(r"ERRORS:\s*(.*?)\s*REVISED ANSWER:\s*(.*)", text, re.S | re.I)
+    if not m:
+        return None, None
+    errors = [e.strip("-* ").strip() for e in m.group(1).splitlines() if e.strip("-* ").strip()]
+    errors = [e for e in errors if e.lower() not in ("none", "none.")]
+    revised = m.group(2).strip()
+    return errors, (revised if len(revised.split()) >= 40 else None)
+
+
+GATE_PROMPT = """You are an impartial reviewer of personal finance advice. Compare two answers to the same question, using the reference passages to check facts.
+
+Judge, in this order of importance:
+1. Accuracy: no false rules, invented numbers or invented products.
+2. Helpfulness: answers the actual question with specific, practical steps for this person.
+3. Clarity: no filler, no boilerplate.
+
+Question:
+{question}
+
+Reference passages:
+{passages}
+
+Answer A:
+{a}
+
+Answer B:
+{b}
+
+Reply with exactly one word: A, B or TIE."""
+
+
+def parse_gate(text):
+    m = re.search(r"\b(TIE|A|B)\b", text.strip().upper())
+    return m.group(1) if m else None
