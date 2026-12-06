@@ -14,7 +14,7 @@ import trl_utils as u
 OUT = os.environ.get("TRL_OUT", "/fs/nexus-scratch/kakhil/trl_outputs")
 STAGE = os.environ.get("TRL_STAGE", "retrieve")
 TAG = os.environ.get("TRL_TAG", "_v4")
-REVISER = os.environ.get("TRL_REVISER", "Qwen/Qwen3-32B")
+REVISER = os.environ.get("TRL_REVISER", "Qwen/Qwen3-14B")
 GATE = os.environ.get("TRL_GATE", "allenai/OLMo-2-1124-13B-Instruct")
 LIMIT = int(os.environ.get("TRL_LIMIT", "0"))
 K = int(os.environ.get("TRL_K", "4"))
