@@ -86,7 +86,7 @@ elif STAGE == "gate":
                 a, b = (x["revised"], x["answer"]) if f else (x["answer"], x["revised"])
                 prompts.append(r.GATE_PROMPT.format(question=x["question"], passages=x["passages"], a=a, b=b))
             convs = [[{"role": "user", "content": p}] for p in prompts]
-            outs = [o[0] for o in u.generate_chat(model, tok, convs, batch_size=8, max_new_tokens=5,
+            outs = [o[0] for o in u.generate_chat(model, tok, convs, batch_size=2, max_new_tokens=5,
                                                   temperature=0.01, top_p=1.0, enable_thinking=False)]
             verdicts = []
             for o, f in zip(outs, flips):

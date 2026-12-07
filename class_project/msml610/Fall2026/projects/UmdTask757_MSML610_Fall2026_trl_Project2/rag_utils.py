@@ -464,15 +464,18 @@ def build_rag_messages(question, passages):
 
 REVISER_PROMPT = """You are a senior financial planner and fact checker. Below is a personal finance question, reference passages from official and textbook sources, and a draft answer written by another advisor.
 
-Your job:
-1. Check every factual claim in the draft (account rules, tax treatment, limits, product facts, definitions) against the passages and your own knowledge.
-2. Rewrite the answer so that it is correct, specific and helpful for this person.
+Step 1: check every factual claim in the draft (account rules, tax treatment, limits, product facts, definitions). Put each claim in one of three groups:
+- WRONG: contradicted by the passages or false based on well established knowledge. These are errors.
+- CORRECT BUT NOT IN THE PASSAGES: true general knowledge that the passages simply do not cover. These are NOT errors. Keep them.
+- SPECULATION: a guess presented as a fact, such as how often companies do something. Soften it into a suggestion, such as "ask whether they will waive it".
 
-Rules for the rewrite:
-- Fix or remove every wrong or unsupported claim. Never invent numbers, products or rules.
-- Use the passages for rules and cite them as [1], [2] when you rely on them. Do not cite a passage that does not support the sentence.
+Step 2: write the improved answer for the person.
+- Fix every WRONG claim. Never invent numbers, products or rules.
+- Keep correct, useful advice even when no passage covers it.
+- Cite a passage as [1], [2] only when it directly supports the sentence.
+- Never mention "the passages", "the references" or "the sources" in the answer. Write naturally to the person.
 - Remove filler: no generic empathy openers, no boilerplate disclaimers, and no "Scenario" labels unless a missing detail truly changes the advice.
-- Keep the useful advice and structure of the draft. Aim for 150 to 350 words.
+- Keep the useful structure of the draft. Aim for 150 to 350 words.
 
 Question:
 {question}
@@ -485,9 +488,9 @@ Draft answer:
 
 Reply in exactly this format:
 ERRORS:
-- one line per wrong or unsupported claim in the draft, or "- none"
+- one line per WRONG claim only, saying what is wrong and the correct fact, or "- none"
 REVISED ANSWER:
-the full rewritten answer"""
+the full improved answer"""
 
 
 def parse_revision(text):

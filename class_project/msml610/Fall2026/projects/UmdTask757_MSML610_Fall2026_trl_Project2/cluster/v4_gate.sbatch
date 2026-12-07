@@ -12,6 +12,7 @@
 
 source /fs/nexus-scratch/kakhil/envs/trl/bin/activate
 export HF_HOME=/fs/nexus-scratch/kakhil/hf_cache
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 cd /fs/nexus-scratch/kakhil/msml610_trl/class_project/msml610/Fall2026/projects/UmdTask757_MSML610_Fall2026_trl_Project2/cluster
 
 TRL_STAGE=gate python v4_build_data.py
