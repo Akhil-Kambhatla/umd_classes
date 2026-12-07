@@ -457,7 +457,11 @@ def retrieval_query(question, max_words=120):
     return " ".join(question.split()[:max_words])
 
 
+NO_PASSAGES = "(no relevant passages found)"
+
+
 def build_rag_messages(question, passages):
+    passages = passages if passages.strip() else NO_PASSAGES
     user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
     return [{"role": "system", "content": RAG_SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
@@ -735,3 +739,403 @@ Reply with exactly one word: A, B or TIE."""
 def parse_gate(text):
     m = re.search(r"\b(TIE|A|B)\b", text.strip().upper())
     return m.group(1) if m else None
+
+
+TEACHER_RAG_PROMPT = (
+    "You are an experienced personal finance advisor. Give definitive, "
+    "specific, risk aware advice that fits the person's situation: lead with "
+    "a clear recommendation, give concrete next steps, and point out the main "
+    "risks and trade-offs. You are given numbered reference passages from "
+    "official and textbook sources. Use them for rules, limits, tax treatment "
+    "and product facts, and cite a passage number in brackets, such as [2], "
+    "only when that passage directly states the fact you are citing. If the "
+    "passages do not cover something the person needs, answer from general "
+    "knowledge without a citation, and do not invent exact figures, limits, "
+    "rates or dates; describe them in general terms instead. Never mention "
+    "passages, documents, sources or references to the person; write as if "
+    "the knowledge is your own. Never promise returns."
+)
+
+
+def build_teacher_messages(question, passages):
+    user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
+    return [{"role": "system", "content": TEACHER_RAG_PROMPT},
+            {"role": "user", "content": user}]
+
+
+def select_passages(chunks, chunk_ids, scores, threshold):
+    keep = [(c, s) for c, s in zip(chunk_ids, scores) if s >= threshold]
+    if not keep:
+        return {"passages": "", "chunk_ids": [], "scores": []}
+    hits = chunks.loc[[c for c, _ in keep]]
+    return {"passages": format_passages(hits),
+            "chunk_ids": [int(c) for c, _ in keep],
+            "scores": [round(float(s), 4) for _, s in keep]}
+
+
+def rerank_probs(model_name, pairs, batch_size=64, device=None):
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    tok = AutoTokenizer.from_pretrained(model_name)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_name).to(device).eval()
+    out = []
+    for i in range(0, len(pairs), batch_size):
+        q, d = zip(*pairs[i:i + batch_size])
+        enc = tok(list(q), list(d), truncation=True, max_length=512,
+                  padding=True, return_tensors="pt").to(device)
+        with torch.no_grad():
+            logits = model(**enc).logits[:, 0].float()
+        out += torch.sigmoid(logits).cpu().tolist()
+    return out
+
+
+SENT_BREAK = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(*\[]*[A-Z0-9$])")
+ABBREV = re.compile(
+    r"\b(?:U\.S|e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|No|Inc|Co|Jr|Sr|St|approx"
+    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.[\"')\]]*$", re.I)
+CITE_TAG = re.compile(r"\s*\[\d+(?:\s*[,-]\s*\d+)*\]")
+BULLET = re.compile(r"^\s*(?:#+\s*|[-*+]\s+|\d+[.)]\s+)")
+
+
+def split_sentences(text):
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        start = 0
+        for m in SENT_BREAK.finditer(line):
+            piece = line[start:m.start()].strip()
+            if ABBREV.search(piece):
+                continue
+            out.append(line[start:m.start()].strip())
+            start = m.end()
+        out.append(line[start:].strip())
+    return [s for s in out if s]
+
+
+def clean_sentence(s):
+    s = CITE_TAG.sub("", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+    s = BULLET.sub("", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+HALF = r"(?:\.5|\s?1/2|\s?½|\s+and\s+a\s+half)"
+MONEY_RE = re.compile(
+    r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"(?:\s?(?:k|K|M|B|million|billion|thousand)\b)?")
+PERCENT_RE = re.compile(r"(?<![\d.,])(\d+(?:\.\d+)?)\s?(?:%|percent\b)")
+NOT_AGE = (r"(?!\s*(?:years?(?!\s+old)|months?|days?|weeks?|times|percent"
+           r"|%|employees|hours))")
+AGE_RE = re.compile(
+    rf"\b(?:ages?|aged|turns?|turning|reach(?:es|ing)?|until|before|after"
+    rf"|over|under)\s+(\d{{2}}{HALF}?)(?![\d%/]|,\d){NOT_AGE}"
+    rf"|\b(\d{{2}}{HALF}?)(?=\s*(?:years?\s+old|-year-old|or\s+older"
+    rf"|and\s+older|or\s+over|\+))"
+    rf"|\b(59{HALF})")
+YEAR_FACT_RE = re.compile(r"(?<![\d$,.])(19[5-9]\d|20[0-4]\d)(?![\d%]|,\d)")
+PERMISSION_RE = re.compile(
+    r"\b(?:can(?:not|'t|’t|\s+not)?|must|may\s+not|not\s+allowed"
+    r"|penalty[- ]free|tax[- ]free)\b", re.I)
+AGE_MAP = {"59.5": "55", "73": "70", "50": "55", "72": "75", "65": "62"}
+TYPE_ORDER = ["dollar", "percent", "age", "year", "negation"]
+
+
+def candidate_types(s):
+    checks = [("dollar", MONEY_RE), ("percent", PERCENT_RE), ("age", AGE_RE),
+              ("year", YEAR_FACT_RE), ("negation", PERMISSION_RE)]
+    return [t for t, pat in checks if pat.search(s)]
+
+
+def stable_flip(s):
+    return int(hashlib.md5(s.encode()).hexdigest(), 16) % 2 == 0
+
+
+def shift_number(raw, factor):
+    from decimal import ROUND_HALF_UP, Decimal
+
+    s = raw.replace(",", "")
+    dec = len(s.split(".")[1]) if "." in s else 0
+    v = Decimal(s)
+    if v <= 0:
+        return None
+    if dec:
+        step = Decimal(1).scaleb(-dec)
+    else:
+        digits = len(s.lstrip("0"))
+        trailing = len(s) - len(s.rstrip("0"))
+        step = Decimal(10) ** min(trailing, max(0, digits - 2))
+    scaled = (v * Decimal(str(factor)) / step).quantize(
+        Decimal(1), rounding=ROUND_HALF_UP)
+    new = scaled * step
+    if new == v:
+        new = v + step if factor > 1 else v - step
+    if new <= 0:
+        new = v + step
+    whole = s.split(".")[0]
+    if "," in raw or len(whole) <= 3:
+        return f"{new:,.{dec}f}"
+    return f"{new:.{dec}f}"
+
+
+def replace_span(s, m, group, new):
+    a, b = m.span(group)
+    return s[:a] + new + s[b:]
+
+
+def corrupt_number(s, pat):
+    factor = 1.25 if stable_flip(s) else 0.8
+    for m in pat.finditer(s):
+        new = shift_number(m.group(1), factor)
+        if new is not None:
+            return replace_span(s, m, 1, new)
+    return None
+
+
+def age_key(raw):
+    if re.fullmatch(rf"59{HALF}", raw):
+        return "59.5"
+    return raw
+
+
+def corrupt_age(s):
+    for m in AGE_RE.finditer(s):
+        g = next(i for i in (1, 2, 3) if m.group(i))
+        new = AGE_MAP.get(age_key(m.group(g)))
+        if new:
+            return replace_span(s, m, g, new)
+    return None
+
+
+def corrupt_year(s):
+    m = YEAR_FACT_RE.search(s)
+    if not m:
+        return None
+    delta = 1 if stable_flip(s) else -1
+    return replace_span(s, m, 1, str(int(m.group(1)) + delta))
+
+
+PLURAL_SUBJECTS = {"you", "we", "they", "i", "people", "both", "all"}
+
+
+def must_flip(s, m):
+    prev = re.findall(r"[A-Za-z']+", s[:m.start()])
+    p = prev[-1].lower() if prev else ""
+    plural = p in PLURAL_SUBJECTS or (p.endswith("s") and p not in
+                                      {"is", "this", "us", "plus", "its"})
+    return "do not have to" if plural else "does not have to"
+
+
+def penalty_free_flip(s, m):
+    prev = re.findall(r"[A-Za-z']+", s[:m.start()])
+    p = prev[-1].lower() if prev else ""
+    attributive = p in {"a", "an", "the", "your", "this", "that", "any"}
+    return "penalized" if attributive else "subject to a penalty"
+
+
+NEGATION_RULES = [
+    (re.compile(r"\bpenalty[- ]free\b", re.I), penalty_free_flip),
+    (re.compile(r"\bsubject to an? penalty\b", re.I), "penalty free"),
+    (re.compile(r"\btax[- ]free\b", re.I), "taxable"),
+    (re.compile(r"\btaxable\b", re.I), "tax-free"),
+    (re.compile(r"\bnot allowed\b", re.I), "allowed"),
+    (re.compile(r"\bmay not\b", re.I), "may"),
+    (re.compile(r"\b(?:cannot|can't|can’t|can not)\b", re.I), "can"),
+    (re.compile(r"\bcan\b", re.I), "cannot"),
+    (re.compile(r"\b(?:do|does) not have to\b|\b(?:don't|doesn't|"
+                r"don’t|doesn’t) have to\b", re.I), "must"),
+    (re.compile(r"\bmust\b(?!\s+not)", re.I), must_flip),
+    (re.compile(r"\b(?:is not|isn't|isn’t)\b", re.I), "is"),
+    (re.compile(r"\bis\b(?!\s+not)", re.I), "is not"),
+]
+
+
+def corrupt_negation(s):
+    for pat, rep in NEGATION_RULES:
+        m = pat.search(s)
+        if not m:
+            continue
+        new = rep(s, m) if callable(rep) else rep
+        if m.group(0)[0].isupper():
+            new = new[0].upper() + new[1:]
+        return s[:m.start()] + new + s[m.end():]
+    return None
+
+
+def corrupt_sentence(s):
+    rules = [("dollar", lambda x: corrupt_number(x, MONEY_RE)),
+             ("percent", lambda x: corrupt_number(x, PERCENT_RE)),
+             ("age", corrupt_age), ("year", corrupt_year),
+             ("negation", corrupt_negation)]
+    for kind, fn in rules:
+        new = fn(s)
+        if new and new != s:
+            return new, kind
+    return None
+
+
+NLI_MAX_LENGTH = 512
+NLI_HYP_TOKENS = 96
+NLI_WINDOW_TOKENS = NLI_MAX_LENGTH - NLI_HYP_TOKENS - 16
+VERIFY_ENTAIL = 0.8
+VERIFY_CONTRA = 0.1
+CORRUPT_ENTAIL = 0.3
+MIN_FACT_WORDS = 5
+
+
+class NLI:
+    def __init__(self, model_name, device=None, batch_size=32):
+        import torch
+        from transformers import (
+            AutoModelForSequenceClassification,
+            AutoTokenizer,
+        )
+
+        self.device = device or ("cuda" if torch.cuda.is_available()
+                                 else "cpu")
+        self.tok = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            model_name).to(self.device).eval()
+        labels = {v.lower(): k for k, v in
+                  self.model.config.id2label.items()}
+        self.ent = next(k for n, k in labels.items() if n.startswith("entail"))
+        self.con = next(k for n, k in labels.items()
+                        if n.startswith("contradict"))
+        self.batch_size = batch_size
+        self.cache = {}
+
+    def n_tokens(self, text):
+        return len(self.tok(text, add_special_tokens=False)["input_ids"])
+
+    def windows(self, key, header, text, budget=NLI_WINDOW_TOKENS):
+        if key in self.cache:
+            return self.cache[key]
+        head = header.strip()
+        room = budget - self.n_tokens(head + "\n")
+        units = []
+        for s in split_sentences(text):
+            ids = self.tok(s, add_special_tokens=False)["input_ids"]
+            if len(ids) <= room:
+                units.append((s, len(ids)))
+                continue
+            for i in range(0, len(ids), room):
+                piece = self.tok.decode(ids[i:i + room]).strip()
+                units.append((piece, min(room, len(ids) - i)))
+        out, cur, n = [], [], 0
+        for s, k in units:
+            if cur and n + k > room:
+                out.append(" ".join(x for x, _ in cur))
+                cur = [cur[-1]] if cur[-1][1] + k <= room else []
+                n = sum(x for _, x in cur)
+            cur.append((s, k))
+            n += k
+        if cur:
+            out.append(" ".join(x for x, _ in cur))
+        self.cache[key] = [head + "\n" + w for w in out]
+        return self.cache[key]
+
+    def score(self, premises, hypotheses):
+        import torch
+
+        out = []
+        for i in range(0, len(premises), self.batch_size):
+            enc = self.tok(premises[i:i + self.batch_size],
+                           hypotheses[i:i + self.batch_size],
+                           truncation="only_first",
+                           max_length=NLI_MAX_LENGTH, padding=True,
+                           return_tensors="pt").to(self.device)
+            with torch.no_grad():
+                probs = self.model(**enc).logits.float().softmax(-1).cpu()
+            for p in probs.tolist():
+                out.append({"entail": round(p[self.ent], 4),
+                            "contra": round(p[self.con], 4)})
+        return out
+
+
+def fact_candidates(answer, nli):
+    out = []
+    for s in split_sentences(answer):
+        hyp = clean_sentence(s)
+        if hyp.endswith("?") or len(hyp.split()) < MIN_FACT_WORDS:
+            continue
+        types = candidate_types(hyp)
+        if not types or nli.n_tokens(hyp) > NLI_HYP_TOKENS:
+            continue
+        out.append({"sentence": s, "hypothesis": hyp, "types": types})
+    return out
+
+
+def verify_answer(answer, retriever, nli, k=4, entail=VERIFY_ENTAIL,
+                  contra=VERIFY_CONTRA):
+    rows = []
+    for c in fact_candidates(answer, nli):
+        hits = retriever.search(c["hypothesis"], k=k)
+        wins = [(int(h["chunk_id"]), w) for _, h in hits.iterrows()
+                for w in nli.windows(int(h["chunk_id"]), h["header"],
+                                     h["text"])]
+        if not wins:
+            continue
+        scores = nli.score([w for _, w in wins],
+                           [c["hypothesis"]] * len(wins))
+        best = max(range(len(wins)), key=lambda i: scores[i]["entail"])
+        ok = (scores[best]["entail"] >= entail
+              and scores[best]["contra"] < contra)
+        rows.append({**c, "verified": ok, "chunk_id": wins[best][0],
+                     "window": wins[best][1] if ok else "",
+                     "entail": scores[best]["entail"],
+                     "contra": scores[best]["contra"]})
+    return rows
+
+
+def corrupt_answer(answer, verified, nli, max_pairs=2,
+                   entail=CORRUPT_ENTAIL):
+    options, reasons = [], []
+    for i, v in enumerate(verified):
+        c = corrupt_sentence(v["sentence"])
+        if c is None:
+            reasons.append("no_rule")
+            continue
+        options.append((TYPE_ORDER.index(c[1]), i, v, c[0], c[1]))
+    options.sort(key=lambda x: (x[0], x[1]))
+    reasons += ["over_limit"] * max(0, len(options) - max_pairs)
+    chosen = options[:max_pairs]
+    if not chosen:
+        return [], reasons
+    hyps = [clean_sentence(c[3]) for c in chosen]
+    scores = nli.score([c[2]["window"] for c in chosen], hyps)
+    pairs = []
+    for (_, _, v, bad, kind), hyp, sc in zip(chosen, hyps, scores):
+        if sc["entail"] >= entail:
+            reasons.append("entailment_not_dropped")
+            continue
+        pairs.append({"corruption_type": kind,
+                      "original_sentence": v["sentence"],
+                      "corrupted_sentence": bad,
+                      "evidence": v["window"], "chunk_id": v["chunk_id"],
+                      "entail_before": v["entail"],
+                      "contra_before": v["contra"],
+                      "entail_after": sc["entail"],
+                      "contra_after": sc["contra"],
+                      "rejected": answer.replace(v["sentence"], bad, 1)})
+    return pairs, reasons
+
+
+def format_pair_sample(x, passage_chars=300):
+    out = ["=" * 80, f"ID: {x['example_id']}  TYPE: {x['corruption_type']}",
+           "Q: " + x["question"][:400], "", "PASSAGES:"]
+    chunks = split_passages(x["passages"])
+    if not chunks:
+        out.append("- none")
+    for p in chunks.values():
+        out.append(" ".join(p.split())[:passage_chars])
+    out += ["", "ORIGINAL: " + x["original_sentence"],
+            "CORRUPTED: " + x["corrupted_sentence"],
+            "EVIDENCE: " + " ".join(x["evidence"].split()),
+            (f"NLI before: entail {x['entail_before']:.3f} "
+             f"contra {x['contra_before']:.3f}  after: entail "
+             f"{x['entail_after']:.3f} contra {x['contra_after']:.3f}"), ""]
+    return "\n".join(out)

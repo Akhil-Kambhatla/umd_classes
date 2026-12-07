@@ -19,6 +19,16 @@ LIMIT = int(os.environ.get("TRL_LIMIT", "0"))
 K = int(os.environ.get("TRL_K", "4"))
 SAMPLES = int(os.environ.get("TRL_SAMPLES", "0"))
 REVISE_TOKENS = int(os.environ.get("TRL_REVISE_TOKENS", "900"))
+TEACHER = os.environ.get("TRL_TEACHER",
+                         "Akhil-Theerthala/Kuvera-8B-qwen3-v0.2.1")
+NLI_MODEL = os.environ.get("TRL_NLI",
+                           "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli")
+EMBED = os.environ.get("TRL_EMBED", r.EMBED_MODEL)
+RERANK = os.environ.get("TRL_RERANK", r.RERANK_MODEL)
+MIN_RERANK = float(os.environ.get("TRL_MIN_RERANK", "0.05"))
+WRITE_BATCH = int(os.environ.get("TRL_WRITE_BATCH", "8"))
+WRITE_TOKENS = 700
+MAX_PAIRS = 2
 CHUNK = 64
 DIR = f"{OUT}/data{TAG}"
 REV_COLS = ["example_id", "raw", "status", "edits", "revised", "changed"]
@@ -63,6 +73,73 @@ def rag_prompts(df):
 
 def as_completion(texts):
     return [[{"role": "assistant", "content": t}] for t in texts]
+
+
+def drop_test(df):
+    path = f"{OUT}/test_questions.jsonl"
+    if not os.path.exists(path):
+        print("no test_questions.jsonl found, skipping test filter",
+              flush=True)
+        return df
+    test = set(u.load_jsonl(path)["question"].map(r.norm_text))
+    keep = ~df["question"].map(r.norm_text).isin(test)
+    print("dropped test questions", int((~keep).sum()), flush=True)
+    return df[keep].reset_index(drop=True)
+
+
+def rerank_scores(df):
+    path = f"{DIR}/rerank.jsonl"
+    if os.path.exists(path):
+        return u.load_jsonl(path)
+    chunks = pd.read_json(f"{OUT}/rag/chunks.jsonl", lines=True)
+    docs = (chunks["header"] + "\n" + chunks["text"]).tolist()
+    pos = {int(c): i for i, c in enumerate(chunks["chunk_id"])}
+    pairs = [(r.retrieval_query(q), docs[pos[int(c)]])
+             for q, ids in zip(df["question"], df["chunk_ids"]) for c in ids]
+    flat = r.rerank_probs(RERANK, pairs)
+    scores, i = [], 0
+    for ids in df["chunk_ids"]:
+        scores.append([round(float(s), 4) for s in flat[i:i + len(ids)]])
+        i += len(ids)
+    out = pd.DataFrame({"example_id": df["example_id"].values,
+                        "all_chunk_ids": df["chunk_ids"].values,
+                        "all_scores": scores})
+    u.save_jsonl(out, path)
+    return out
+
+
+def log_rerank(sc):
+    flat = pd.Series([s for x in sc["all_scores"] for s in x], dtype=float)
+    top = sc["all_scores"].map(lambda x: max(x) if x else 0.0)
+    qs = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]
+    print("reranker scores all", " ".join(
+        f"q{int(q * 100)} {flat.quantile(q):.3f}" for q in qs), flush=True)
+    print("reranker scores top1", " ".join(
+        f"q{int(q * 100)} {top.quantile(q):.3f}" for q in qs), flush=True)
+    for t in sorted({0.01, 0.02, 0.05, 0.1, 0.2, MIN_RERANK}):
+        kept = pd.Series([sum(s >= t for s in x) for x in sc["all_scores"]])
+        print(f"threshold {t:.2f}: mean passages kept {kept.mean():.2f}, "
+              f"questions with 0 passages {int((kept == 0).sum())} "
+              f"of {len(sc)}", flush=True)
+
+
+def load_written():
+    return load_chunks("written", WRITE_COLS)
+
+
+def load_retriever():
+    import numpy as np
+
+    chunks = pd.read_json(f"{OUT}/rag/chunks.jsonl", lines=True)
+    emb_path = f"{OUT}/rag/embeddings.npy"
+    emb = np.load(emb_path) if os.path.exists(emb_path) else None
+    return r.Retriever(chunks, embeddings=emb, embed_model=EMBED,
+                       rerank_model=RERANK)
+
+
+WRITE_COLS = ["example_id", "question", "passages", "chunk_ids", "scores",
+              "answer", "n_tokens"]
+VERIFY_COLS = ["example_id", "candidates"]
 
 
 if STAGE == "retrieve":
@@ -146,7 +223,7 @@ elif STAGE == "gate":
     print("gated total", len(gate), "verdicts", counts(gate["verdict"]),
           flush=True)
 
-elif STAGE == "assemble":
+elif STAGE == "assemble_revise":
     data = with_passages(data)
     rev = load_chunks("revised", REV_COLS)
     gate = load_chunks("gate", GATE_COLS)
@@ -188,3 +265,134 @@ elif STAGE == "assemble":
     with open(f"{DIR}/samples.txt", "w") as f:
         for _, x in sample.iterrows():
             f.write(r.format_sample(x) + "\n")
+
+elif STAGE == "write":
+    data = drop_test(with_passages(data))
+    sc = rerank_scores(data)
+    log_rerank(sc)
+    chunks = pd.read_json(f"{OUT}/rag/chunks.jsonl", lines=True)
+    chunks = chunks.set_index("chunk_id", drop=False)
+    sel = pd.DataFrame([r.select_passages(chunks, ids, s, MIN_RERANK)
+                        for ids, s in zip(sc["all_chunk_ids"],
+                                          sc["all_scores"])])
+    sel.insert(0, "example_id", sc["example_id"].values)
+    data = data.drop(columns=["passages", "chunk_ids"]).merge(
+        sel, on="example_id")
+    jobs = todo("written", len(data))
+    if jobs:
+        model, tok = u.load_judge(TEACHER)
+        print("teacher on", model.device, flush=True)
+    for start in jobs:
+        part = data.iloc[start:start + CHUNK]
+        part = part.loc[(part["question"].str.len()
+                         + part["passages"].str.len()).sort_values().index]
+        convs = [r.build_teacher_messages(q, p) if p
+                 else u.build_advisor_messages(q)
+                 for q, p in zip(part["question"], part["passages"])]
+        outs = [o[0] for o in u.generate_chat(
+            model, tok, convs, batch_size=WRITE_BATCH,
+            max_new_tokens=WRITE_TOKENS, temperature=0.5, top_p=0.9,
+            seed=start, enable_thinking=False)]
+        out = part[["example_id", "question", "passages", "chunk_ids",
+                    "scores"]].copy()
+        out["answer"] = outs
+        out["n_tokens"] = [len(tok(o, add_special_tokens=False)["input_ids"])
+                           for o in outs]
+        u.save_jsonl(out[WRITE_COLS], f"{DIR}/written/chunk_{start:05d}.jsonl")
+        print("wrote examples", start, "to", start + len(part) - 1,
+              "of", len(data), flush=True)
+    w = load_written()
+    has = w["passages"].str.len() > 0
+    print("written", len(w), "with passages", int(has.sum()),
+          "without passages", int((~has).sum()), flush=True)
+    print("mean answer words", round(w["answer"].map(u.word_count).mean(), 1),
+          "answers at token limit",
+          int((w["n_tokens"] >= WRITE_TOKENS - 2).sum()), flush=True)
+
+elif STAGE == "verify":
+    w = load_written()
+    w = w[w["answer"].str.strip().str.len() > 0].reset_index(drop=True)
+    jobs = todo("verified", len(w))
+    if jobs:
+        retriever = load_retriever()
+        nli = r.NLI(NLI_MODEL)
+        print("nli on", nli.device, flush=True)
+    for start in jobs:
+        part = w.iloc[start:start + CHUNK]
+        cands = [r.verify_answer(a, retriever, nli, k=K)
+                 for a in part["answer"]]
+        out = pd.DataFrame({"example_id": part["example_id"].values,
+                            "candidates": cands})
+        u.save_jsonl(out, f"{DIR}/verified/chunk_{start:05d}.jsonl")
+        print("verified examples", start, "to", start + len(part) - 1,
+              "of", len(w), "verified sentences",
+              sum(c["verified"] for x in cands for c in x), flush=True)
+    v = load_chunks("verified", VERIFY_COLS)
+    flat = [c for x in v["candidates"] for c in x]
+    print("candidates", len(flat), "verified",
+          sum(c["verified"] for c in flat), flush=True)
+
+elif STAGE == "corrupt":
+    w = load_written().merge(load_chunks("verified", VERIFY_COLS),
+                             on="example_id")
+    nli = r.NLI(NLI_MODEL)
+    rows, reasons = [], []
+    for _, x in w.iterrows():
+        ok = [c for c in x["candidates"] if c["verified"]]
+        pairs, why = r.corrupt_answer(x["answer"], ok, nli,
+                                      max_pairs=MAX_PAIRS)
+        reasons += why
+        rows += [{"example_id": x["example_id"], **p} for p in pairs]
+    out = pd.DataFrame(rows)
+    u.save_jsonl(out, f"{DIR}/corrupt.jsonl")
+    u.save_jsonl(pd.DataFrame({"reason": reasons}),
+                 f"{DIR}/corrupt_rejects.jsonl")
+    print("pairs", len(out), "rejections",
+          counts(pd.Series(reasons, dtype=object)), flush=True)
+
+elif STAGE == "assemble":
+    w = load_written()
+    w = w[w["answer"].str.strip().str.len() > 0].reset_index(drop=True)
+    v = load_chunks("verified", VERIFY_COLS)
+    cp = u.load_jsonl(f"{DIR}/corrupt.jsonl") if os.path.getsize(
+        f"{DIR}/corrupt.jsonl") else pd.DataFrame(
+        columns=["example_id", "corruption_type", "rejected"])
+    rej = u.load_jsonl(f"{DIR}/corrupt_rejects.jsonl") if os.path.getsize(
+        f"{DIR}/corrupt_rejects.jsonl") else pd.DataFrame(columns=["reason"])
+    sft = pd.DataFrame({"example_id": w["example_id"],
+                        "prompt": rag_prompts(w),
+                        "completion": as_completion(w["answer"])})
+    u.save_jsonl(sft, f"{OUT}/sft{TAG}.jsonl")
+    pp = cp.merge(w[["example_id", "question", "passages", "answer"]],
+                  on="example_id")
+    meta = ["corruption_type", "original_sentence", "corrupted_sentence",
+            "evidence", "chunk_id", "entail_before", "contra_before",
+            "entail_after", "contra_after"]
+    pairs = pd.DataFrame({"question_id": pp["example_id"],
+                          "prompt": rag_prompts(pp),
+                          "chosen": as_completion(pp["answer"]),
+                          "rejected": as_completion(pp["rejected"])})
+    for c in meta:
+        pairs[c] = pp[c].values
+    u.save_jsonl(pairs, f"{OUT}/pairs{TAG}.jsonl")
+    has = w["passages"].str.len() > 0
+    flat = [c for x in v["candidates"] for c in x]
+    print("questions written", len(w), "with passages", int(has.sum()),
+          "without passages", int((~has).sum()), flush=True)
+    print("mean answer words", round(w["answer"].map(u.word_count).mean(), 1),
+          flush=True)
+    print("candidates found", len(flat), "verified",
+          sum(c["verified"] for c in flat), flush=True)
+    print("pairs made", len(pairs), "from questions",
+          pairs["question_id"].nunique(), flush=True)
+    print("rejections by reason", counts(rej["reason"]), flush=True)
+    print("pairs by corruption type", counts(pairs["corruption_type"]),
+          flush=True)
+    print("sft", len(sft), "written to", f"{OUT}/sft{TAG}.jsonl", flush=True)
+    with open(f"{DIR}/samples.txt", "w") as f:
+        for _, x in pp.head(20).iterrows():
+            f.write(r.format_pair_sample(x) + "\n")
+        for _, x in w.head(5).iterrows():
+            f.write("=" * 80 + "\nFULL ANSWER ID: " + str(x["example_id"])
+                    + "\nQ: " + x["question"] + "\n\nANSWER:\n"
+                    + x["answer"] + "\n\n")
