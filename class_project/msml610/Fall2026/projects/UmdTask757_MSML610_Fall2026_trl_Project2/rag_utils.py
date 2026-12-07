@@ -462,20 +462,31 @@ def build_rag_messages(question, passages):
     return [{"role": "system", "content": RAG_SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
-REVISER_PROMPT = """You are a senior financial planner and fact checker. Below is a personal finance question, reference passages from official and textbook sources, and a draft answer written by another advisor.
+REVISER_PROMPT = """You are a strict fact checker for personal finance advice. \
+Below is a question, numbered reference passages from official and textbook \
+sources, and a draft answer written by another advisor.
 
-Step 1: check every factual claim in the draft (account rules, tax treatment, limits, product facts, definitions). Put each claim in one of three groups:
-- WRONG: contradicted by the passages or false based on well established knowledge. These are errors.
-- CORRECT BUT NOT IN THE PASSAGES: true general knowledge that the passages simply do not cover. These are NOT errors. Keep them.
-- SPECULATION: a guess presented as a fact, such as how often companies do something. Soften it into a suggestion, such as "ask whether they will waive it".
+Your only job is to find claims in the draft that a passage proves wrong.
+- A claim is wrong only when a sentence in a passage directly contradicts it.
+- Do not flag a claim because the passages do not mention it. Leave it alone.
+- Do not use your own memory of rules, limits or amounts. Dollar limits change \
+every year and your memory may be out of date. Trust only the passages.
+- For a yearly dollar limit, flag it only when the passage states the limit \
+for the same tax year that the draft is talking about.
+- Do not rewrite style, wording, tone or structure. Do not add new advice.
 
-Step 2: write the improved answer for the person.
-- Fix every WRONG claim. Never invent numbers, products or rules.
-- Keep correct, useful advice even when no passage covers it.
-- Cite a passage as [1], [2] only when it directly supports the sentence.
-- Never mention "the passages", "the references" or "the sources" in the answer. Write naturally to the person.
-- Remove filler: no generic empathy openers, no boilerplate disclaimers, and no "Scenario" labels unless a missing detail truly changes the advice.
-- Keep the useful structure of the draft. Aim for 150 to 350 words.
+For each proven error write one edit in this format:
+EDIT
+OLD: the wrong text copied exactly, character for character, from the draft. \
+Keep it short: only the words that must change.
+NEW: the corrected replacement text, ending with the passage number in \
+brackets, such as [2].
+EVIDENCE: one sentence copied exactly, word for word, from that passage, \
+that contradicts OLD.
+YEAR: the tax year if the claim is a yearly dollar limit, otherwise none
+
+If no claim in the draft is proven wrong by a passage, reply with exactly:
+NONE
 
 Question:
 {question}
@@ -484,23 +495,219 @@ Reference passages:
 {passages}
 
 Draft answer:
-{draft}
+{draft}"""
 
-Reply in exactly this format:
-ERRORS:
-- one line per WRONG claim only, saying what is wrong and the correct fact, or "- none"
-REVISED ANSWER:
-the full improved answer"""
+EDIT_FIELD = re.compile(
+    r"^\s*(?:\d+[.)]\s*)?(?:[-*]\s*)?\**(OLD|NEW|EVIDENCE|YEAR)\**\s*:\s*(.*)$",
+    re.I)
+EDIT_HEADER = re.compile(r"^\s*\**\s*EDIT\b[\s\d:#*.)-]*$", re.I)
+PASSAGE_START = re.compile(r"^\[(\d+)\]\s", re.M)
+CITATION = re.compile(r"\[(\d+)\]")
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+SINGLE_QUOTES = "".join(map(chr, (0x2018, 0x2019, 0x201A, 0x201B, 0x2032)))
+DOUBLE_QUOTES = "".join(map(chr, (0x201C, 0x201D, 0x201E, 0x201F, 0x2033)))
+DASHES = chr(0x2013) + chr(0x2014)
+QUOTES = str.maketrans({**{c: "'" for c in SINGLE_QUOTES},
+                        **{c: '"' for c in DOUBLE_QUOTES},
+                        **{c: "-" for c in DASHES}, chr(0xA0): " "})
+QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`", chr(0x201C): chr(0x201D)}
+MIN_EVIDENCE_WORDS = 5
+FUZZY_RATIO = 0.9
 
 
-def parse_revision(text):
-    m = re.search(r"ERRORS:\s*(.*?)\s*REVISED ANSWER:\s*(.*)", text, re.S | re.I)
-    if not m:
-        return None, None
-    errors = [e.strip("-* ").strip() for e in m.group(1).splitlines() if e.strip("-* ").strip()]
-    errors = [e for e in errors if e.lower() not in ("none", "none.")]
-    revised = m.group(2).strip()
-    return errors, (revised if len(revised.split()) >= 40 else None)
+def norm_text(t):
+    t = t.translate(QUOTES).replace("**", "").replace("`", "")
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def split_passages(passages):
+    starts = list(PASSAGE_START.finditer(passages))
+    out = {}
+    for i, m in enumerate(starts):
+        end = starts[i + 1].start() if i + 1 < len(starts) else len(passages)
+        out[int(m.group(1))] = passages[m.start():end].strip()
+    return out
+
+
+def clean_field(v):
+    v = v.strip()
+    while len(v) >= 2 and QUOTE_PAIRS.get(v[0]) == v[-1]:
+        v = v[1:-1].strip()
+    return v
+
+
+def first_line(v):
+    return next((x for x in v.splitlines() if x.strip()), "")
+
+
+def parse_edits(text):
+    edits, cur, field = [], None, None
+    for line in text.splitlines():
+        if EDIT_HEADER.match(line):
+            field = None
+            continue
+        m = EDIT_FIELD.match(line)
+        if m:
+            field = m.group(1).lower()
+            if cur is None or (field == "old" and "old" in cur):
+                cur = {}
+                edits.append(cur)
+            cur[field] = m.group(2)
+        elif cur is not None and field is not None:
+            cur[field] += "\n" + line
+    out = []
+    for e in edits:
+        year = YEAR_RE.search(first_line(e.get("year", "")))
+        evidence = first_line(e.get("evidence", ""))
+        out.append({"old": clean_field(e.get("old", "")),
+                    "new": clean_field(e.get("new", "")),
+                    "evidence": clean_field(evidence),
+                    "year": year.group(0) if year else None})
+    return out
+
+
+def flexible_pattern(old):
+    parts = []
+    for ch in old.translate(QUOTES):
+        if ch.isspace():
+            if not parts or parts[-1] != r"\s+":
+                parts.append(r"\s+")
+        elif ch == "'":
+            parts.append("['" + SINGLE_QUOTES + "]")
+        elif ch == '"':
+            parts.append('["' + DOUBLE_QUOTES + "]")
+        elif ch == "-":
+            parts.append("[-" + DASHES + "]")
+        else:
+            parts.append(re.escape(ch))
+    return re.compile("".join(parts))
+
+
+def fuzzy_ratio(needle, hay, threshold=FUZZY_RATIO):
+    import difflib
+
+    n, h = norm_text(needle), norm_text(hay)
+    if not n:
+        return 0.0
+    if n in h:
+        return 1.0
+    nw, hw = n.split(), h.split()
+    best = 0.0
+    for size in range(max(1, len(nw) - 2), len(nw) + 3):
+        for i in range(0, max(1, len(hw) - size + 1)):
+            window = " ".join(hw[i:i + size])
+            sm = difflib.SequenceMatcher(None, n, window, autojunk=False)
+            if sm.real_quick_ratio() < threshold:
+                continue
+            if sm.quick_ratio() < threshold:
+                continue
+            best = max(best, sm.ratio())
+    return best
+
+
+def numbers(t):
+    return {x.replace(",", "") for x in NUMBER_RE.findall(t)}
+
+
+def check_edit(edit, draft, passages):
+    if not edit["old"]:
+        return "missing_old", None
+    if not edit["new"]:
+        return "missing_new", None
+    if not edit["evidence"]:
+        return "missing_evidence", None
+    if not flexible_pattern(edit["old"]).search(draft):
+        return "old_not_in_draft", None
+    body = CITATION.sub("", edit["new"])
+    if norm_text(body) == norm_text(edit["old"]):
+        return "no_change", None
+    cited = [int(c) for c in CITATION.findall(edit["new"])]
+    if not cited:
+        return "no_citation", None
+    found = [n for n in cited if n in passages]
+    if not found:
+        return "citation_out_of_range", None
+    if len(edit["evidence"].split()) < MIN_EVIDENCE_WORDS:
+        return "evidence_too_short", None
+    ratio, n = max((fuzzy_ratio(edit["evidence"], passages[k]), k)
+                   for k in found)
+    if ratio < FUZZY_RATIO:
+        return "evidence_not_in_passage", None
+    if edit["year"] and edit["year"] not in passages[n]:
+        return "year_not_in_passage", n
+    if numbers(body) - numbers(edit["old"]) - numbers(passages[n]):
+        return "new_number_not_in_passage", n
+    return "ok", n
+
+
+def apply_edits(draft, edits):
+    text = draft
+    for e in edits:
+        if not e["ok"]:
+            continue
+        pat = flexible_pattern(e["old"])
+        if not pat.search(text):
+            e["ok"], e["reason"] = False, "overlaps_earlier_edit"
+            continue
+        text = pat.sub(lambda m: e["new"], text)
+    return text
+
+
+def parse_revision(text, draft, passages):
+    edits = parse_edits(text or "")
+    if not edits:
+        head = re.sub(r"[^A-Z]", "", (text or "").strip().upper()[:12])
+        status = "none" if head.startswith("NONE") else "unparsed"
+        return {"status": status, "edits": [], "revised": draft,
+                "changed": False}
+    chunks = split_passages(passages)
+    for e in edits:
+        e["reason"], e["passage"] = check_edit(e, draft, chunks)
+        e["ok"] = e["reason"] == "ok"
+    revised = apply_edits(draft, edits)
+    return {"status": "edits", "edits": edits, "revised": revised,
+            "changed": revised != draft}
+
+
+def revision_stats(rev):
+    edits = [e for es in rev["edits"] for e in es]
+    reasons = pd.Series([e["reason"] for e in edits if not e["ok"]],
+                        dtype=object).value_counts()
+    lines = [
+        f"examples {len(rev)}",
+        "reviser status " + ", ".join(
+            f"{k} {v}" for k, v in rev["status"].value_counts().items()),
+        f"examples with at least one proposed edit "
+        f"{int((rev['edits'].map(len) > 0).sum())}",
+        f"proposed edits {len(edits)}",
+        f"edits passed validation {sum(e['ok'] for e in edits)}",
+        "rejected edit reasons " + (", ".join(
+            f"{k} {v}" for k, v in reasons.items()) or "none"),
+        f"examples changed {int(rev['changed'].sum())}",
+    ]
+    return lines
+
+
+def format_sample(x, passage_chars=300):
+    out = ["=" * 80, "ID: " + str(x["example_id"]),
+           "Q: " + x["question"][:400], "", "PASSAGES:"]
+    for n, p in split_passages(x["passages"]).items():
+        out.append(" ".join(p.split())[:passage_chars])
+    out += ["", f"REVISER STATUS: {x['status']}", "EDITS:"]
+    if not x["edits"]:
+        out.append("- none proposed")
+    for i, e in enumerate(x["edits"], start=1):
+        verdict = "PASS" if e["ok"] else "FAIL " + e["reason"]
+        out += [f"{i}. {verdict} (passage {e['passage']}, "
+                f"year {e['year']})",
+                "   OLD: " + e["old"], "   NEW: " + e["new"],
+                "   EVIDENCE: " + e["evidence"]]
+    verdict = x.get("verdict")
+    out += ["", "CHANGED: " + str(bool(x["changed"])),
+            "GATE: " + (str(verdict) if isinstance(verdict, str) else "-"),
+            "", "DRAFT:", x["answer"], "", "REVISED:", x["revised"], ""]
+    return "\n".join(out)
 
 
 GATE_PROMPT = """You are an impartial reviewer of personal finance advice. Compare two answers to the same question, using the reference passages to check facts.
