@@ -966,16 +966,56 @@ def corrupt_negation(s):
     return None
 
 
-def corrupt_sentence(s):
-    rules = [("dollar", lambda x: corrupt_number(x, MONEY_RE)),
+MONEY_SCALE = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6,
+               "b": 1e9, "billion": 1e9}
+
+
+def money_values(s):
+    out = []
+    for m in MONEY_RE.finditer(s):
+        unit = m.group(0)[m.end(1) - m.start(0):].strip().lower()
+        num = float(m.group(1).replace(",", ""))
+        out.append(num * MONEY_SCALE.get(unit, 1))
+    return out
+
+
+def money_order(s):
+    v = money_values(s)
+    return [[(a > b) - (a < b) for b in v] for a in v]
+
+
+def corrupt_dollar(s):
+    first = 1.25 if stable_flip(s) else 0.8
+    second = 0.8 if first == 1.25 else 1.25
+    before = money_order(s)
+    for m in MONEY_RE.finditer(s):
+        if shift_number(m.group(1), first) is None:
+            continue
+        for f in (first, second):
+            new = replace_span(s, m, 1, shift_number(m.group(1), f))
+            if money_order(new) == before:
+                return new, None
+        return None, "order_broken"
+    return None, None
+
+
+def try_corrupt(s):
+    new, why = corrupt_dollar(s)
+    if why:
+        return None, why
+    rules = [("dollar", lambda x: new),
              ("percent", lambda x: corrupt_number(x, PERCENT_RE)),
              ("age", corrupt_age), ("year", corrupt_year),
              ("negation", corrupt_negation)]
     for kind, fn in rules:
-        new = fn(s)
-        if new and new != s:
-            return new, kind
-    return None
+        out = fn(s)
+        if out and out != s:
+            return (out, kind), None
+    return None, "no_rule"
+
+
+def corrupt_sentence(s):
+    return try_corrupt(s)[0]
 
 
 NLI_MAX_LENGTH = 512
@@ -1069,6 +1109,15 @@ def fact_candidates(answer, nli):
     return out
 
 
+VERIFY_YEAR_RE = re.compile(r"(?<![\d$,.])(20[0-3]\d)(?![\d%]|,\d)")
+
+
+def year_mismatch(sentence, window):
+    s = set(VERIFY_YEAR_RE.findall(sentence))
+    w = set(VERIFY_YEAR_RE.findall(window))
+    return bool(s and w and not s <= w)
+
+
 def verify_answer(answer, retriever, nli, k=4, entail=VERIFY_ENTAIL,
                   contra=VERIFY_CONTRA):
     rows = []
@@ -1084,7 +1133,11 @@ def verify_answer(answer, retriever, nli, k=4, entail=VERIFY_ENTAIL,
         best = max(range(len(wins)), key=lambda i: scores[i]["entail"])
         ok = (scores[best]["entail"] >= entail
               and scores[best]["contra"] < contra)
-        rows.append({**c, "verified": ok, "chunk_id": wins[best][0],
+        reason = "" if ok else "not_entailed"
+        if ok and year_mismatch(c["hypothesis"], wins[best][1]):
+            ok, reason = False, "year_mismatch"
+        rows.append({**c, "verified": ok, "reason": reason,
+                     "chunk_id": wins[best][0],
                      "window": wins[best][1] if ok else "",
                      "entail": scores[best]["entail"],
                      "contra": scores[best]["contra"]})
@@ -1095,9 +1148,9 @@ def corrupt_answer(answer, verified, nli, max_pairs=2,
                    entail=CORRUPT_ENTAIL):
     options, reasons = [], []
     for i, v in enumerate(verified):
-        c = corrupt_sentence(v["sentence"])
+        c, why = try_corrupt(v["sentence"])
         if c is None:
-            reasons.append("no_rule")
+            reasons.append(why)
             continue
         options.append((TYPE_ORDER.index(c[1]), i, v, c[0], c[1]))
     options.sort(key=lambda x: (x[0], x[1]))
