@@ -18,6 +18,8 @@ TAG = os.environ.get("TRL_TAG", "_v4")
 STAGE = os.environ.get("TRL_STAGE", "sft")
 STUDENT = os.environ.get("TRL_STUDENT", "Qwen/Qwen2.5-1.5B-Instruct")
 LIMIT = int(os.environ.get("TRL_LIMIT", "0"))
+OPTIM = os.environ.get("TRL_OPTIM", "adafactor")
+OPTIMIZERS = {"adamw": "adamw_torch_fused", "adafactor": "adafactor"}
 MIN_ENTAIL = 0.9
 ADVICE_WORDS = ["recommend", "verify", "consider", "remember", "should",
                 "may want", "might want", "check", "it's wise", "it is wise"]
@@ -170,6 +172,19 @@ def check_dpo(trainer, n_train, n_eval, ml):
     log("dpo check: no pair was dropped or exceeds max_length", ml)
 
 
+def check_precompute(trainer):
+    cols = ["ref_chosen_logps", "ref_rejected_logps"]
+    for name, ds in [("train", trainer.train_dataset),
+                     ("eval", trainer.eval_dataset)]:
+        missing = [c for c in cols if c not in ds.column_names]
+        if missing:
+            sys.exit(f"dpo: {name} split lacks precomputed {missing}")
+    if trainer.ref_model is not None:
+        sys.exit("dpo: a reference model is still loaded after precompute")
+    log("dpo precompute: reference log probs ready for train and eval, "
+        "no reference model kept")
+
+
 def check_rm(trainer, n_train, n_eval):
     got = (len(trainer.train_dataset), len(trainer.eval_dataset))
     if got != (n_train, n_eval):
@@ -179,7 +194,8 @@ def check_rm(trainer, n_train, n_eval):
 
 def train_args(out_dir, lr, epochs, bs, accum, logging_steps):
     return dict(output_dir=out_dir, num_train_epochs=epochs,
-                learning_rate=lr, per_device_train_batch_size=bs,
+                learning_rate=lr, optim=OPTIMIZERS[OPTIM],
+                per_device_train_batch_size=bs,
                 per_device_eval_batch_size=bs,
                 gradient_accumulation_steps=accum if GPU else 1,
                 lr_scheduler_type="cosine", warmup_steps=0.03,
@@ -189,7 +205,19 @@ def train_args(out_dir, lr, epochs, bs, accum, logging_steps):
                 model_init_kwargs={"dtype": torch.float32}, **EXTRA)
 
 
+def peak_gpu_gb():
+    if not GPU:
+        return None
+    return round(torch.cuda.max_memory_allocated() / 2**30, 2)
+
+
 def finish(trainer, out_dir, info):
+    peak = peak_gpu_gb()
+    opt = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
+    opt_class = type(opt).__name__
+    log("optimizer", OPTIM, opt_class, "peak gpu memory allocated GB", peak)
+    info = {**info, "optim": OPTIM, "optimizer_class": opt_class,
+            "peak_gpu_mem_gb": peak}
     trainer.model.to(torch.bfloat16)
     trainer.save_model(out_dir)
     with open(f"{out_dir}/log_history.json", "w") as f:
@@ -225,7 +253,7 @@ def run_sft():
     lens = [n for n, k in zip(lens, keep) if k]
     ds = Dataset.from_pandas(data[["prompt", "completion"]],
                              preserve_index=False)
-    args = SFTConfig(**train_args(SFT_DIR, 1e-5, 2, 2, 8, 10),
+    args = SFTConfig(**train_args(SFT_DIR, 1e-5, 2, 1, 16, 10),
                      max_length=ml, completion_only_loss=True)
     trainer = SFTTrainer(model=STUDENT, args=args, train_dataset=ds,
                          processing_class=tok)
@@ -255,13 +283,15 @@ def run_dpo():
 
     need_sft()
     tok, train, ev, ml, info = pair_data("dpo")
-    args = DPOConfig(**train_args(DPO_DIR, 5e-7, 2, 2, 8, 1), beta=0.3,
-                     max_length=ml, eval_strategy="epoch")
+    args = DPOConfig(**train_args(DPO_DIR, 5e-7, 2, 1, 16, 1), beta=0.3,
+                     max_length=ml, eval_strategy="epoch",
+                     precompute_ref_log_probs=True)
     trainer = DPOTrainer(model=SFT_DIR, args=args,
                          train_dataset=u.pairs_to_dataset(train),
                          eval_dataset=u.pairs_to_dataset(ev),
                          processing_class=tok)
     check_dpo(trainer, len(train), len(ev), ml)
+    check_precompute(trainer)
     trainer.train()
     metrics = trainer.evaluate()
     log("held out reward accuracy", metrics["eval_rewards/accuracies"],
@@ -277,7 +307,7 @@ def run_rm():
     need_sft()
     tok, train, ev, ml, info = pair_data("rm")
     args = RewardConfig(**train_args(RM_DIR, 1e-5, 1, 2, 8, 1),
-                        max_length=ml, optim="adafactor")
+                        max_length=ml)
     trainer = RewardTrainer(model=SFT_DIR, args=args,
                             train_dataset=u.pairs_to_dataset(train),
                             eval_dataset=u.pairs_to_dataset(ev),
@@ -297,9 +327,11 @@ def main():
               "rm": (run_rm, RM_DIR)}
     if STAGE not in stages:
         sys.exit(f"unknown TRL_STAGE {STAGE}; use one of {list(stages)}")
+    if OPTIM not in OPTIMIZERS:
+        sys.exit(f"unknown TRL_OPTIM {OPTIM}; use one of {list(OPTIMIZERS)}")
     run, out_dir = stages[STAGE]
-    log("stage", STAGE, "student", STUDENT, "limit", LIMIT, "gpu", GPU,
-        "out", out_dir)
+    log("stage", STAGE, "student", STUDENT, "limit", LIMIT, "optim", OPTIM,
+        "gpu", GPU, "out", out_dir)
     if os.path.exists(f"{out_dir}/config.json"):
         log("model already saved, skipping:", out_dir)
         return

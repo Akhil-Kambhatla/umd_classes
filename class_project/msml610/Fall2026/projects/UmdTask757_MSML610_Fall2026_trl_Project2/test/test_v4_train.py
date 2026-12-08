@@ -138,10 +138,13 @@ def test_split_by_question():
     assert len(train) + len(ev) == len(pairs)
 
 
-def run(out, stage, limit=0, check=True):
+def run(out, stage, limit=0, check=True, optim=None):
     env = {**os.environ, "TRL_OUT": str(out), "TRL_TAG": "_t",
            "TRL_STAGE": stage, "TRL_STUDENT": STUDENT,
            "TRL_LIMIT": str(limit)}
+    env.pop("TRL_OPTIM", None)
+    if optim:
+        env["TRL_OPTIM"] = optim
     res = subprocess.run([sys.executable, "v4_train.py"],
                          cwd=ROOT / "cluster", env=env, capture_output=True,
                          text=True, check=False)
@@ -203,6 +206,57 @@ def test_dpo_stage(out_dir):
     assert "eval_rewards/margins" in m["eval"]
     assert "held out reward accuracy" in logs["dpo"]
     assert (model_dir(out, "dpo") / "log_history.json").exists()
+    assert "reference log probs ready for train and eval" in logs["dpo"]
+
+
+@pytest.mark.parametrize("kind", ["sft", "dpo", "reward"])
+def test_default_optimizer_and_memory(out_dir, kind):
+    out, _ = out_dir
+    m = load_metrics(out, kind)
+    assert m["optim"] == "adafactor"
+    assert m["optimizer_class"] == "Adafactor"
+    assert "peak_gpu_mem_gb" in m
+    assert m["peak_gpu_mem_gb"] is None or m["peak_gpu_mem_gb"] > 0
+
+
+def test_adamw_optimizer(out_dir):
+    out, _ = out_dir
+    res = run(out, "sft", limit=5, optim="adamw")
+    assert "optim adamw" in res.stdout
+    m = json.loads((out / f"sft_model_t_{SHORT}_limit5" / "metrics.json")
+                   .read_text())
+    assert m["optim"] == "adamw"
+    assert m["optimizer_class"] == "AdamW"
+
+
+def test_unknown_optimizer(out_dir):
+    out, _ = out_dir
+    res = run(out, "sft", limit=2, check=False, optim="sgd")
+    assert res.returncode != 0
+    assert "unknown TRL_OPTIM sgd" in res.stderr
+
+
+class FakeData:
+    def __init__(self, cols):
+        self.column_names = cols
+
+
+class FakeTrainer:
+    def __init__(self, eval_cols, ref_model=None):
+        cols = ["prompt_ids", "ref_chosen_logps", "ref_rejected_logps"]
+        self.train_dataset = FakeData(cols)
+        self.eval_dataset = FakeData(eval_cols)
+        self.ref_model = ref_model
+
+
+def test_check_precompute():
+    t.check_precompute(FakeTrainer(["ref_chosen_logps",
+                                    "ref_rejected_logps"]))
+    with pytest.raises(SystemExit, match="eval split lacks"):
+        t.check_precompute(FakeTrainer(["ref_chosen_logps"]))
+    with pytest.raises(SystemExit, match="reference model is still"):
+        t.check_precompute(FakeTrainer(["ref_chosen_logps",
+                                        "ref_rejected_logps"], object()))
 
 
 def test_rm_stage(out_dir):

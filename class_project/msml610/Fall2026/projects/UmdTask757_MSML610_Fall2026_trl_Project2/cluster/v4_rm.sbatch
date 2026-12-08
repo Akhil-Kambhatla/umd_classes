@@ -15,6 +15,7 @@ export HF_HOME=/fs/nexus-scratch/kakhil/hf_cache
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TRL_TAG=${TRL_TAG:-_v4}
 export TRL_LIMIT=${TRL_LIMIT:-0}
+export TRL_OPTIM=${TRL_OPTIM:-adafactor}
 export TRL_STUDENT=${TRL_STUDENT:-Qwen/Qwen2.5-1.5B-Instruct}
 ROOT=/fs/nexus-scratch/kakhil/msml610_trl/class_project/msml610/Fall2026
 cd $ROOT/projects/UmdTask757_MSML610_Fall2026_trl_Project2/cluster
