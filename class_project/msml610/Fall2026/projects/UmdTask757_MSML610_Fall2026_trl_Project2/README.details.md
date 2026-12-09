@@ -288,12 +288,13 @@ TRL_NUM_SHARDS=4 sbatch --array=0-3 cluster/v4_write.sbatch
   the pair splits (`split_pairs` and `v4_train.split_by_question`), every
   TRL trainer, the audit sample and the bootstrap (2,000 resamples).
   Sampling during data generation uses a fixed seed per chunk
-- **Versions**: `requirements.txt` pins every package to the version in the
-  built image, including `trl==1.19.0`, `transformers==5.24.1`,
-  `torch==2.15.0`, `datasets==5.2.0` and `accelerate==1.16.0`;
-  `cluster/requirements.txt` pins the crawler packages
-  - `docker_build.sh` writes `docker_build.version.log`, the list of every
-    package in the image (git ignores it)
+- **Versions**: all packages are pinned in `requirements.txt` and
+  `cluster/requirements.txt`; `requirements.txt` pins the image packages,
+  including `trl==1.19.0`, `transformers==5.24.1`, `torch==2.15.0`,
+  `datasets==5.2.0` and `accelerate==1.16.0`, and `cluster/requirements.txt`
+  pins the crawler packages
+  - `docker_build.sh` writes `docker_build.version.log` locally, with the
+    installed package versions; it is not in the repo
 - **Large outputs** (models, sampled answers, judge chunks, the crawled
   library, embeddings) live on cluster scratch under `TRL_OUT`, not in the
   repo
