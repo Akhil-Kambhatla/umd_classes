@@ -27,17 +27,20 @@ All scores come from `results/final_v4/summary.csv`. One judge,
 "Overall" is the mean of four sub scores from 1 to 10, with a 95% bootstrap
 interval in brackets. W / T / L counts wins, ties and losses against the base
 model of the same size that sees the same passages (`base_0.5b_rag` or
-`base_1.5b_rag`). The quiz has 30 true or false statements.
+`base_1.5b_rag`). The quiz has 30 true or false statements. "Overconf %" is
+the share of answers with a phrase from the second overconfident list
+(`trl_utils.is_overconfident`), computed from
+`results/final_v4/answers_<model>.jsonl` (section 10 of the notebook).
 
-| Model           | Overall [95% CI]  | W / T / L vs base | Quiz % |
-|-----------------|-------------------|-------------------|--------|
-| `base_0.5b`     | 5.67 [5.42, 5.92] | 81 / 29 / 89      | 43.3   |
-| `base_0.5b_rag` | 5.75 [5.48, 6.02] | reference         | 50.0   |
-| `v3_dpo_0.5b`   | 7.61 [7.41, 7.79] | 145 / 30 / 24     | 73.3   |
-| `v4_dpo_0.5b`   | 7.74 [7.54, 7.91] | 163 / 21 / 15     | 83.3   |
-| `base_1.5b_rag` | 7.95 [7.83, 8.06] | reference         | 93.3   |
-| `v4_sft_1.5b`   | 8.38 [8.26, 8.48] | 121 / 47 / 32     | 96.7   |
-| `v4_dpo_1.5b`   | 8.47 [8.36, 8.57] | 131 / 52 / 17     | 96.7   |
+| Model           | Overall [95% CI]  | W / T / L vs base | Quiz % | Overconf % |
+|-----------------|-------------------|-------------------|--------|------------|
+| `base_0.5b`     | 5.67 [5.42, 5.92] | 81 / 29 / 89      | 43.3   | 3.0        |
+| `base_0.5b_rag` | 5.75 [5.48, 6.02] | reference         | 50.0   | 0.5        |
+| `v3_dpo_0.5b`   | 7.61 [7.41, 7.79] | 145 / 30 / 24     | 73.3   | 2.0        |
+| `v4_dpo_0.5b`   | 7.74 [7.54, 7.91] | 163 / 21 / 15     | 83.3   | 5.5        |
+| `base_1.5b_rag` | 7.95 [7.83, 8.06] | reference         | 93.3   | 1.0        |
+| `v4_sft_1.5b`   | 8.38 [8.26, 8.48] | 121 / 47 / 32     | 96.7   | 2.0        |
+| `v4_dpo_1.5b`   | 8.47 [8.36, 8.57] | 131 / 52 / 17     | 96.7   | 2.5        |
 
 - `base_0.5b` vs `base_0.5b_rag` is an even split (sign test p = 0.59).
   Every tuned model has a sign test p value below 0.001.
@@ -58,6 +61,13 @@ Main findings, as stated in `trl.example.ipynb`:
 - **v4 is not shown to be more factual** than the base model with passages:
   the manual audit found 7 of 20 flagged sentences were real errors for v4 and
   4 of 20 for the base, about 0.16 vs 0.09 real errors per answer, within noise
+- **No drop in overconfident claims**: the project objective. Every model
+  uses an overconfident phrase in at most 13 of 200 answers, and the tuned
+  models are not flagged less often than the base models (v4 DPO 0.5B 5.5%
+  vs 0.5% for the base with passages; 2.5% vs 1.0% at 1.5B). Most matches
+  are not real overconfidence ("without risking", "no guaranteed return",
+  an employer match called a guaranteed return). v1 and v2 were also flat
+  (2.0% base, 1.5% v1, 3.0% v2)
 - **The phi-4 judge missed every real error** found in the manual audit: it
   reported zero contradictions on every answer that contains one
 - **An LLM reviser** (Qwen3-14B with an OLMo-2-13B gatekeeper) could not tell

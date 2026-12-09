@@ -37,22 +37,29 @@
 
 # %%
 import logging
+import os
 import warnings
 
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
+import huggingface_hub
 import pandas as pd
 import torch
 import transformers
 import trl
+import trl_utils as u
 from datasets import Dataset
 from IPython.display import display
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-import trl_utils as u
-
 warnings.filterwarnings("ignore")
 transformers.logging.set_verbosity_error()
-logging.basicConfig(level=logging.INFO)
+huggingface_hub.utils.disable_progress_bars()
+logging.basicConfig(level=logging.WARNING)
+for name in ["httpx", "httpx2", "huggingface_hub", "urllib3", "filelock"]:
+    logging.getLogger(name).setLevel(logging.WARNING)
 _LOG = logging.getLogger(__name__)
+_LOG.setLevel(logging.INFO)
 
 MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
 DEVICE_ARGS = {} if torch.cuda.is_available() else {"use_cpu": True}
@@ -158,6 +165,9 @@ print("peak memory so far (MB):", u.free_memory())
 #   on the training answers
 # - SFT copies style; it cannot tell the model what not to do, which is why
 #   the next stages use bad answers too
+# - The SFT answer contradicts itself: "Gold is a safe investment", then "it's
+#   not a stable asset"; 8 examples teach the tone of a careful answer, not
+#   correct facts
 
 # %% [markdown]
 # # Part 3: Reward Modeling with `RewardTrainer`
@@ -210,8 +220,10 @@ print("peak memory so far (MB):", u.free_memory())
 # **Key observations**
 # - `accuracy` is the share of training pairs where chosen scores above rejected
 # - `margin` is the average score gap; it grows as the model separates the two
-# - The reward model now prefers the careful gold answer it has never seen,
-#   because it learned the pattern, not the 8 sentences
+# - The reward model ranked the careful gold answer above the overconfident
+#   one on this one unseen example: a good sign that it picked up a pattern
+#   beyond the 8 training pairs, but one example is not proof of a general
+#   pattern
 
 # %% [markdown]
 # # Part 4: Direct Preference Optimization with `DPOTrainer`
@@ -258,8 +270,9 @@ print("peak memory so far (MB):", u.free_memory())
 #   to careful answers than before training
 # - DPO needs memory for two models (policy and reference) but no sampling
 #   and no reward model, which is why it is the common default today
-# - The full project trained DPO on 908 to 7,000+ pairs; here it is 8 pairs,
-#   so changes in the generated text are small
+# - The full project trained DPO on hundreds to thousands of pairs (1,755 in
+#   v1, 908 in v2, 537 fact pairs in v4); here it is 8 pairs, so changes in
+#   the generated text are small
 
 # %% [markdown]
 # # Part 5: Reinforcement Learning with `GRPOTrainer`
@@ -314,6 +327,9 @@ print("peak memory so far (MB):", u.free_memory())
 #   CPU is far too few for a clear trend, so read this cell for the mechanics:
 #   sample a group, score it, update by group advantage
 # - `kl` measures drift from the reference model and starts at zero
+# - Every sampled completion hit the 48 token limit
+#   (`completions/clipped_ratio` = 1), so on CPU the reward partly scores cut
+#   off text
 # - The reward function is the whole specification of "good"
 #   - The full project showed what goes wrong with a keyword reward: the model
 #     learned to stuff keywords and invent numbers (reward hacking)

@@ -1553,6 +1553,150 @@ def style_table(df):
     return out.round(1)
 
 
+def bootstrap_mean_ci(values, n=2000, seed=42):
+    import numpy as np
+
+    x = np.asarray(values, dtype=float)
+    rng = np.random.default_rng(seed)
+    means = x[rng.integers(0, len(x), size=(n, len(x)))].mean(axis=1)
+    return (
+        float(x.mean()),
+        float(np.percentile(means, 2.5)),
+        float(np.percentile(means, 97.5)),
+    )
+
+
+def load_v4_answers(model):
+    return load_jsonl(results_path("final_v4", f"answers_{model}.jsonl"))
+
+
+def overconfident_table(models=V4_MODELS, n=2000, seed=42):
+    rows = []
+    for model in models:
+        answers = load_v4_answers(model)["answer"]
+        flags = [float(is_overconfident(a)) for a in answers]
+        words = [word_count(a) for a in answers]
+        rate, rate_lo, rate_hi = bootstrap_mean_ci(flags, n, seed)
+        mean_w, w_lo, w_hi = bootstrap_mean_ci(words, n, seed)
+        rows.append(
+            {
+                "model": model,
+                "answers": len(answers),
+                "overconfident_answers": int(sum(flags)),
+                "overconfident_pct": 100 * rate,
+                "overconfident_lo": 100 * rate_lo,
+                "overconfident_hi": 100 * rate_hi,
+                "mean_words": mean_w,
+                "mean_words_lo": w_lo,
+                "mean_words_hi": w_hi,
+            }
+        )
+    return pd.DataFrame(rows).round(2)
+
+
+def format_overconfident_table(df):
+    return pd.DataFrame(
+        {
+            "model": df["model"],
+            "flagged": [
+                f"{k} / {n}"
+                for k, n in zip(df["overconfident_answers"], df["answers"])
+            ],
+            "overconfident_pct [95% CI]": [
+                f"{m:.1f} [{lo:.1f}, {hi:.1f}]"
+                for m, lo, hi in zip(
+                    df["overconfident_pct"],
+                    df["overconfident_lo"],
+                    df["overconfident_hi"],
+                )
+            ],
+            "mean_words [95% CI]": [
+                f"{m:.0f} [{lo:.0f}, {hi:.0f}]"
+                for m, lo, hi in zip(
+                    df["mean_words"], df["mean_words_lo"], df["mean_words_hi"]
+                )
+            ],
+        }
+    )
+
+
+def v1_v2_overconfident_table():
+    df = pd.read_csv(results_path("final", "summary.csv"))
+    n = 200
+    return pd.DataFrame(
+        {
+            "model": df["model"],
+            "overconfident_pct": 100 * df["overconfident_rate"],
+            "overconfident_answers": (df["overconfident_rate"] * n)
+            .round()
+            .astype(int),
+            "mean_words": df["mean_words"],
+            "judge_win_pct_vs_base": 100 * df["win_vs_base"],
+            "judge_loss_pct_vs_base": 100 * df["loss_vs_base"],
+        }
+    ).round(2)
+
+
+def plot_overconfident(df):
+    import matplotlib.pyplot as plt
+
+    models = df["model"].astype(str)
+    err = [
+        df["overconfident_pct"] - df["overconfident_lo"],
+        df["overconfident_hi"] - df["overconfident_pct"],
+    ]
+    fig, ax = plt.subplots(figsize=(11, 3.8))
+    ax.bar(
+        models,
+        df["overconfident_pct"],
+        yerr=err,
+        capsize=4,
+        color=model_colors(models),
+    )
+    tops = zip(df["overconfident_pct"], df["overconfident_hi"])
+    for i, (v, hi) in enumerate(tops):
+        ax.text(i, hi + 0.3, f"{v:.1f}%", ha="center", fontsize=9)
+    ax.set_ylim(0, max(df["overconfident_hi"]) + 2)
+    ax.set_ylabel("% of answers flagged")
+    ax.set_title(
+        "Answers with an overconfident phrase, 200 test questions, "
+        "95% bootstrap CI"
+    )
+    ax.tick_params(axis="x", rotation=30)
+    fig.tight_layout()
+    plt.show()
+
+
+def overconfident_matches(models=V4_MODELS, context=60):
+    rows = []
+    for model in models:
+        for qid, answer in load_v4_answers(model)[
+            ["question_id", "answer"]
+        ].itertuples(index=False):
+            for term in EVAL_OVERCONFIDENT_TERMS:
+                for m in re.finditer(r"\b" + term, answer, re.IGNORECASE):
+                    start = max(0, m.start() - context)
+                    snippet = answer[start : m.end() + context]
+                    rows.append(
+                        {
+                            "model": model,
+                            "question_id": qid,
+                            "term": term,
+                            "match": m.group(0),
+                            "context": " ".join(snippet.split()),
+                        }
+                    )
+    return pd.DataFrame(rows)
+
+
+def overconfident_term_counts(matches):
+    counts = matches.pivot_table(
+        index="term", columns="model", values="match", aggfunc="count"
+    ).fillna(0)
+    cols = [m for m in V4_MODELS if m in counts.columns]
+    return counts[cols].astype(int)
+
+
 def nli_table(df):
     out = pd.DataFrame({"model": df["model"].astype(str)})
     out["checked_sentences_per_answer"] = df["nli_candidates_per_answer"]

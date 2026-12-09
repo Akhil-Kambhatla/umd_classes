@@ -51,9 +51,8 @@ import logging
 import warnings
 
 import pandas as pd
-from IPython.display import display
-
 import trl_utils as u
+from IPython.display import display
 
 warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO)
@@ -424,7 +423,7 @@ display(u.sub_score_table(summary))
 #   caution from 7.37 to 8.21 over the passage-grounded base
 # - **Accuracy barely moves at 1.5B** (8.55 base with passages vs 8.62 and
 #   8.65): by the judge's reading, the base model with passages is already
-#   about as accurate; section 10 checks this claim more carefully
+#   about as accurate; section 11 checks this claim more carefully
 # - Missing information stays below 8 for every model: answers still often
 #   skip details that change the advice, such as income or filing status
 
@@ -458,7 +457,103 @@ display(u.style_table(summary))
 #   verify) rather than by adding boilerplate
 
 # %% [markdown]
-# ## 10. Fact Check: NLI, a Manual Audit and the Judge
+# ## 10. Overconfident Claims: the Project Objective
+#
+# - The project description asks to "measure the drop in overconfident
+#   claims", comparing the reward model win rate, the rate of overconfident
+#   claims and the answer length of the base and tuned models on the 200
+#   held out questions
+# - **What counts as overconfident**: an answer is flagged if it contains at
+#   least one phrase from `EVAL_OVERCONFIDENT_TERMS` in `trl_utils.py`
+#   (`is_overconfident`), for example:
+#   - "will definitely", "certain to rise", "never lose"
+#   - "safe bet", "easy money", "guaranteed returns", "huge gains"
+#   - "always beat the market", "zero risk", "without risk",
+#     "can't go wrong", "won't lose"
+# - This is a **second, different list** from the one in the v1 reward
+#   (`OVERCONFIDENT_TERMS`: "guaranteed", "risk-free", "can't lose", "sure
+#   thing", ...), so a model cannot score well here only by avoiding the
+#   words it was trained to avoid
+# - The rate is a phrase match, not a reading of the claim: it counts
+#   wording, and the matches below show how far wording is from meaning
+
+# %% [markdown]
+# ### v1 and v2 (results/final)
+#
+# - `results/final/summary.csv` stores the overconfident rate, the mean
+#   length and the OLMo-2-7B judge win and loss rates against the base model
+# - **The reward model win rate is not saved there**: `cluster/evaluate.py`
+#   wrote it to `eval_summary.csv` on the cluster, and that file was not
+#   copied into `results/`, so we do not report a number for it
+
+# %%
+display(u.v1_v2_overconfident_table())
+
+# %% [markdown]
+# - Overconfident answers: 4 of 200 for the base model, 3 for v1 and 6 for
+#   v2; with so few flags, one or two answers move the rate by a full point
+# - v1 does not show a drop worth the name (2.0% to 1.5%, one answer), and
+#   v2 is slightly higher (3.0%)
+# - Length barely changes (216 to 222 words)
+
+# %% [markdown]
+# ### All nine models (results/final_v4)
+#
+# - Computed here from `results/final_v4/answers_<model>.jsonl` with
+#   `u.overconfident_table`: the share of answers flagged and the mean word
+#   count, each with a 95% bootstrap interval (2,000 resamples, seed 42)
+
+# %%
+overconfident = u.overconfident_table()
+display(u.format_overconfident_table(overconfident))
+u.plot_overconfident(overconfident)
+
+# %% [markdown]
+# - **No drop**: every model is flagged on few answers (1 to 13 of 200),
+#   and the tuned models are not flagged less than the base models
+# - At 0.5B, v4 is flagged the most (6.5% SFT, 5.5% DPO), above
+#   `base_0.5b_rag` (0.5%); at 1.5B, v4 (2.0% and 2.5%) is close to
+#   `base_1.5b_rag` (1.0%) with overlapping intervals
+# - Tuned answers are shorter: about 260 words against 300 to 380 for the
+#   base models
+
+# %% [markdown]
+# - Which phrases matched? Only 3 of the 14 phrases ever match, in any
+#   model:
+
+# %%
+matches = u.overconfident_matches()
+display(u.overconfident_term_counts(matches))
+
+# %%
+display(
+    matches.loc[matches["model"] == "v4_sft_0.5b", ["question_id", "context"]]
+)
+
+# %% [markdown]
+# - Reading the 55 matches by hand, most are **not** overconfident claims:
+#   - 15 of 16 "without risk" matches are "without risking ..." (for
+#     example "without risking penalties"): the phrase has no word end, so it
+#     matches a longer word
+#   - 12 are about an employer 401(k) match, usually "free money and a
+#     guaranteed return", a common and mostly fair description
+#   - many negate or warn: "offers no guaranteed return", "don't expect
+#     guaranteed returns", "avoid providers that suggest guaranteed returns"
+#   - the 3 "won't lose" matches are factual (vested match, cash principal)
+# - Only a few are real overstatements, for example "your 401k's tax
+#   deduction is irreplaceable, it's a guaranteed return that outweighs
+#   potential Roth gains" (v4 DPO 0.5B) and "bonds often come with a
+#   guaranteed return, making them safer" (`base_0.5b`)
+# - **What the numbers show**: the base Qwen2.5 Instruct models already
+#   rarely make overconfident claims of this kind, so there was little to
+#   remove; our tuning did not measurably reduce them, and the small rise at
+#   0.5B comes mostly from v4 answers that use "guaranteed return" more
+#   often, usually in a careful sense
+# - The real risk in these answers is a confident wrong fact, not a
+#   promise of returns; section 11 measures that
+
+# %% [markdown]
+# ## 11. Fact Check: NLI, a Manual Audit and the Judge
 #
 # - The judge score says v4 is better; does v4 make **fewer factual
 #   errors**? We checked three ways
@@ -531,7 +626,7 @@ display(u.audit_summary(audit))
 #   errors, still within noise, and the judge cannot measure this
 
 # %% [markdown]
-# ## 11. Side by Side Answers
+# ## 12. Side by Side Answers
 #
 # - Two test questions from `results/final_v4/examples.md`, showing the
 #   first part of each answer, the phi-4 scores and the judge's reason
@@ -572,7 +667,7 @@ u.show_side_by_side(examples[1741])
 # - All three tuned answers get accuracy 9 from the judge
 
 # %% [markdown]
-# ## 12. Limitations
+# ## 13. Limitations
 #
 # - **Teacher overlap**: the teacher model saw the source data of our test
 #   questions, so its answers on them may be better than on new questions,
@@ -603,7 +698,7 @@ u.show_side_by_side(examples[1741])
 #   usual optimizer
 
 # %% [markdown]
-# ## 13. Conclusion
+# ## 14. Conclusion
 #
 # ### What worked
 #
