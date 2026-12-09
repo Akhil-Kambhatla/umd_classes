@@ -1,0 +1,592 @@
+# ---
+# jupyter:
+#   jupytext:
+#     formats: ipynb,py:percent
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.19.3
+#   kernelspec:
+#     display_name: Python 3 (ipykernel)
+#     language: python
+#     name: python3
+# ---
+
+# %% [markdown]
+# # Preference Optimization of Cautious Investment Answers
+#
+# - This notebook tells the full story of the project, from a first naive
+#   reward to the final model, using only saved result files
+# - It never trains or generates: every number comes from `results/`, so it
+#   runs on a laptop CPU in a few minutes
+# - The training code ran on a GPU cluster with `trl==1.19.0`; the API is
+#   explained in `trl.API.ipynb`
+
+# %% [markdown]
+# ## 1. Goal and Question
+#
+# - **Goal**: teach small open models, Qwen2.5 Instruct with 0.5B and 1.5B
+#   parameters, to answer personal finance questions in a way that is:
+#   - **cautious**: names the risks, does not promise returns, asks for or
+#     flags missing details
+#   - **concrete**: gives specific next steps, not only "talk to an advisor"
+#   - **factually correct**: contribution limits, ages, tax rules and
+#     penalties match official sources
+# - **Question**: can preference optimization with Hugging Face TRL make a
+#   small model a careful and accurate advisor, and how do we know it worked?
+# - Why both caution and accuracy matter in finance:
+#   - A confident wrong number (an old IRA limit, a wrong penalty age) can
+#     cost a reader real money, and readers tend to trust a fluent answer
+#   - Caution alone is not enough: an answer full of warnings and no facts is
+#     safe but useless, and as we will see, warnings are easy to fake
+# - The project went through four versions; each section below shows what we
+#   tried, what the numbers said, and what we learned
+
+# %% [markdown]
+# ## Setup
+
+# %%
+import logging
+import warnings
+
+import pandas as pd
+import trl_utils as u
+from IPython.display import display
+
+warnings.filterwarnings("ignore")
+logging.basicConfig(level=logging.INFO)
+_LOG = logging.getLogger(__name__)
+pd.set_option("display.max_colwidth", 200)
+pd.set_option("display.width", 200)
+print("results folder:", u.RESULTS_DIR)
+
+# %% [markdown]
+# ## 2. Data and Split
+#
+# - Source: the `Akhil-Theerthala/Personal-Finance-Queries` dataset on
+#   Hugging Face, real questions people asked about their money
+# - We kept two categories, "Investing & Wealth Building" and "Retirement
+#   Planning", which gives 2,871 questions
+# - We held out 200 questions as a test set with a fixed random seed (42);
+#   no model is trained on them
+# - Finance-Alpaca was considered and rejected: it has too few real advice
+#   questions (most rows are definitions or generic finance text)
+#
+# | Split | Questions | Used for |
+# |---|---|---|
+# | train | 2,671 | building training answers and preference pairs |
+# | test | 200 | every evaluation in this notebook |
+# | total | 2,871 | |
+
+# %% [markdown]
+# ## 3. Version 1: A Keyword Reward and Reward Hacking
+#
+# - Terms used from here on:
+#   - **SFT** (supervised fine-tuning): train the model to copy example
+#     answers word by word
+#   - **Reward model**: a model that reads a question and an answer and
+#     outputs one number, trained so the better answer of a pair scores
+#     higher; its **pairwise accuracy** is the share of held out pairs it
+#     orders correctly
+#   - **DPO** (Direct Preference Optimization): train the model on pairs of
+#     answers (chosen and rejected) so the chosen one becomes more likely
+#     than the rejected one, while staying close to the starting model
+# - v1 scored answers with a keyword rule, `caution_score` in `trl_utils.py`:
+#   - +1 per caution term (risk, diversify, time horizon, ...), at most 3
+#   - +1 per concrete term (index fund, Roth, a dollar amount, ...), at most 3
+#   - -2 per overconfident term (guaranteed, can't lose, ...)
+# - We sampled several base model answers per question, took the highest and
+#   lowest scoring answers as chosen and rejected, and got 1,755 pairs
+# - The reward model reached 75.6% pairwise accuracy and we trained DPO
+# - **What went wrong**: reading 10 answers by hand showed reward hacking,
+#   the model learning to score well on the rule without being more helpful:
+#   - the same template opener in 7 of 10 answers
+#   - invented dollar amounts, since `$` plus a digit counts as concrete
+#   - keyword stuffing, repeating "risk" and "diversify"
+# - Two examples below; `keyword_score` is the v1 reward, `caution_terms` is
+#   the raw count before the cap, and `judge` is the LLM judge score from the
+#   first evaluation (1 to 10)
+
+# %%
+question, ex = u.v1_example(1741)
+print(question[:400])
+display(ex)
+
+# %% [markdown]
+# - The person has less than \$1,000 saved and a credit score of 520
+# - v1 tells them to "increase your monthly savings by \$5,000", a number
+#   that appears nowhere in the question and does not fit their income: it
+#   was invented, and dollar amounts earn reward
+# - The judge scored v1 lower (7) than the base model (8)
+
+# %%
+question, ex = u.v1_example(1569)
+print(question[:400])
+display(ex)
+
+# %% [markdown]
+# - v1 uses caution terms 21 times against 5 for the base answer: keyword
+#   stuffing
+# - Because each group is capped at 3, the reward saw only a small gain, and
+#   the judge saw none (7 vs 7)
+# - **Lesson**: a reward that counts words gets words, not better advice
+
+# %% [markdown]
+# ## 4. Version 2: Labels From an LLM Judge
+#
+# - v2 replaced keywords with a judge: Qwen3-8B read each sampled answer and
+#   gave it a score from 1 to 10
+# - Chosen = best of 4 samples, rejected = worst of 4, and we kept a pair
+#   only if the score gap was at least 2, giving 908 pairs
+# - The reward model reached 67.0% pairwise accuracy, lower than v1
+# - The first evaluation (judge OLMo-2-7B, 200 test questions) compared each
+#   model with the base model question by question:
+#   - **wins / ties / losses**: how often the tuned answer scored higher,
+#     equal or lower than the base answer on the same question
+#   - **sign test**: ignores ties and asks whether the wins vs losses split
+#     could come from a fair coin; a small p value (below 0.05) means the
+#     difference is unlikely to be chance
+
+# %%
+display(u.v1_v2_table())
+
+# %% [markdown]
+# - v1 has the same average as the base model (7.605) and an even win/loss
+#   split (47 vs 44, p = 0.83): no real change
+# - v2 looks better: 7.715 and 52 wins vs 28 losses, p = 0.0097
+# - **Why the gain did not hold**: in the v3 evaluation below, with a
+#   stricter judge prompt, v2 scored 8.00 against 8.05 for the base model and
+#   lost more questions than it won (51 vs 60); a small gain under one judge
+#   was not a robust improvement
+# - Both v1 and v2 add disclaimers (31% and 48.5% vs 13%), which is the
+#   easiest way to look cautious
+
+# %% [markdown]
+# ## 5. Version 3: Distillation From an Expert Model
+#
+# - **Distillation**: let a strong teacher model write the answers and train
+#   the small student to copy them
+# - Teacher: `Akhil-Theerthala/Kuvera-8B-qwen3-v0.2.1`, a finance tuned model
+# - Training data: teacher answers to our training questions plus 6,157
+#   filtered rows of `Kuvera-PersonalFinance-V2.1`, 8,828 SFT examples
+# - Then DPO with chosen = expert answer and rejected = base model answer
+# - The v3 evaluation used OLMo-2-7B with an added "missing information"
+#   criterion and a 30 statement true or false quiz on finance rules
+#   (contribution limits, penalty ages, tax treatment)
+
+# %%
+display(u.v3_table())
+
+# %% [markdown]
+# - v3 SFT is the first clear jump: 8.64, 105 wins vs 17 losses
+# - v3 SFT+DPO scores higher still (8.76, 120 vs 8) but its quiz score fell
+#   to 20%, and 23 of 30 quiz answers could not be parsed
+#   - The quiz code read only the first word of each answer, expecting
+#     "True" or "False"
+#   - The DPO model opened every answer with its learned template instead,
+#     so it no longer followed the instruction to answer true or false first
+# - Why DPO amplified the template: chosen (expert) and rejected (base)
+#   answers differ mostly in **style**, so the easiest way to tell them
+#   apart is the opener and the format; DPO pushes hard on whatever
+#   separates the pair
+# - The v3 reward model reached 99.9% pairwise accuracy for the same reason:
+#   telling expert style from base style is trivial and says nothing about
+#   facts
+# - Answers read much better, but they still **invented facts**, such as
+#   wrong limits and rules; the judge rarely caught them
+# - Disclaimers fell to 9% and 5.5%: the teacher style is direct
+
+# %% [markdown]
+# ## 6. Version 4, Part 1: A Document Library and a Failed Reviser
+#
+# ### The library
+#
+# - To check facts we need trusted text; we built a library from sources
+#   that allow crawling and are public domain or openly licensed
+# - 806 pages split into 6,297 chunks:
+#
+# | Source | Chunks |
+# |---|---|
+# | IRS publications | 2,391 |
+# | US Department of Labor, EBSA | 1,564 |
+# | CFPB | 1,350 |
+# | Saylor Academy Personal Finance (open textbook) | 875 |
+# | FDIC | 117 |
+# | **total** | **6,297** |
+#
+# - **Retrieval** (finding the passages that match a question) is hybrid:
+#   - BM25 keyword search and `bge-base` embeddings, merged with reciprocal
+#     rank fusion (each list votes by rank)
+#   - a `bge-reranker` cross encoder re-scores the top results
+#   - we keep k = 4 passages with reranker score at least 0.05, so some
+#     questions get no passages at all
+#
+# ### A negative result: the reviser
+#
+# - First idea: keep the v3 answers and ask a large model to fix their facts
+#   - Qwen3-14B as a reviser found and rewrote wrong sentences using the
+#     passages, and OLMo-2-13B acted as a gatekeeper approving each change
+# - It failed in three ways:
+#   - it trusted its own outdated memory, for example "correcting" the true
+#     2024 IRA limit of \$7,000 to \$6,500
+#   - it flagged claims as wrong only because the passages did not mention
+#     them
+#   - after we required a quoted piece of evidence, it quoted real passages
+#     that had nothing to do with the claim
+# - Only 1 of 32 test answers improved
+# - **Lesson**: an LLM checking facts with string matched evidence cannot
+#   tell relevant evidence from irrelevant; matching the quote proves the
+#   quote exists, not that it supports the change
+
+# %% [markdown]
+# ## 7. Version 4, Part 2: Grounded Teacher and NLI Verified Fact Pairs
+#
+# - New design: put the passages into the teacher's prompt so facts come from
+#   documents, not memory
+#   - 8,828 teacher answers, 7,199 with passages and 1,629 without (no
+#     passage passed the reranker threshold)
+# - **NLI** (natural language inference): a classifier that reads a premise
+#   (a passage) and a hypothesis (a sentence) and gives the probability that
+#   the premise **entails** (supports) or **contradicts** the sentence; we
+#   use `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`
+# - Fact pairs are built by code, not by an LLM:
+#   1. find answer sentences with numbers, ages, years or negations
+#   2. keep only sentences that NLI says a retrieved passage supports
+#   3. change exactly one fact: a dollar amount, a percent, an age, a year,
+#      or flip a negation ("can" to "cannot")
+#   4. keep the pair only if NLI support drops after the change
+# - Chosen = the original answer, rejected = the same answer with the one
+#   wrong sentence; DPO cannot learn style because style is identical
+# - Filter: keep pairs with entailment before the change of at least 0.9 and
+#   drop negations of advice ("you should" to "you should not"), which are
+#   opinions, not facts
+
+# %%
+by_type, drops = u.pair_filter_table()
+display(by_type)
+display(drops)
+
+# %% [markdown]
+# - 842 pairs before the filter, 537 after; "both" means a pair failed both
+#   rules
+# - Negations dominate (450 of 537), dollar and percent changes come next,
+#   and years and ages are rare; the pairs mostly teach "do not flip a rule"
+# - Below we report the check that every pair really differs in one
+#   sentence, then show one dollar, one percent and one negation pair
+#   - The check was run once on the full pair file (chosen and rejected
+#     answers, 6 MB) and saved to `results/data_v4/pair_checks.json`; the
+#     repo keeps a slim copy of all pairs and full answers only for the 3
+#     examples, which are re-checked here
+#   - `entail_before` and `entail_after` are the NLI support of the best
+#     passage for the original and the changed sentence
+
+# %%
+pairs = u.load_pairs()
+checks = u.load_pair_checks()
+print(f"pairs in slim file: {len(pairs)}")
+print(f"pairs checked: {checks['pairs']}, differ in exactly one sentence: "
+      f"{checks['differ_in_exactly_one_sentence']}")
+pair_ex = u.load_pair_examples()
+print("example pairs re-checked here:",
+      pair_ex.apply(u.pair_differs_in_one_sentence, axis=1).tolist())
+display(u.pair_examples(pair_ex))
+
+# %% [markdown]
+# - Each row is a single edit inside an answer of 200+ words: \$500,000 to
+#   \$630,000, 6% to 8%, "can" to "cannot"
+# - NLI support collapses after the edit (for example 0.99 to 0.28), which
+#   is the evidence that the original matched the source and the edit did
+#   not
+
+# %% [markdown]
+# ## 8. Training Curves
+#
+# - v4 training recipe, same for both sizes:
+#   - SFT on the 8,828 grounded answers: 2 epochs, learning rate 1e-5
+#   - DPO on the 537 fact pairs, starting from the SFT model: beta 0.3,
+#     learning rate 5e-7, 2 epochs (beta controls how far the model may move
+#     from the SFT model; higher means smaller moves)
+#   - a reward model on the same pairs for 1 epoch, as a diagnostic
+#   - Adafactor optimizer, effective batch size 16, fp32 weights with bf16
+#     mixed precision, max length 2,560 tokens, train and held out data split
+#     by question so no question appears in both
+# - Curves come from `log_history.json`, written by the TRL trainers
+#   - **SFT loss**: how badly the model predicts the teacher's next word
+#   - **DPO loss**: starts at ln 2 = 0.693 (no preference) and falls as the
+#     chosen answer becomes more likely than the rejected one
+#   - **reward accuracy**: share of pairs in a batch where chosen beats
+#     rejected
+
+# %%
+u.plot_training_curves()
+
+# %% [markdown]
+# - SFT loss falls fast in the first 100 steps, then slowly; it drops again
+#   at about step 550, the start of the second epoch, when the model sees the
+#   same answers a second time
+# - The 1.5B model ends lower (1.11 vs 1.42): it copies the teacher more
+#   closely
+# - DPO loss starts at 0.693 and ends near 0.4 at both sizes; reward accuracy
+#   starts at 0 because chosen and rejected begin with equal scores
+# - DPO and reward model curves are noisy because each step sees only 16
+#   pairs, and there are only 483 training pairs (31 steps per epoch)
+# - Held out results (54 pairs never seen in training):
+
+# %%
+display(u.train_eval_table())
+
+# %% [markdown]
+# - DPO 1.5B orders 92.6% of held out pairs correctly; the 1.5B reward model
+#   reaches 98.1%
+# - These are high partly because the task is easy: some corrupted sentences
+#   read oddly ("this cannot significantly erode returns"), so the wrong one
+#   stands out even without knowing the rule
+
+# %% [markdown]
+# ## 9. Final Results
+#
+# - **Different judges, different scales**: `results/final` used OLMo-2-7B,
+#   `results/final_v3` used OLMo-2-7B with a different prompt, and
+#   `results/final_v4` uses `microsoft/phi-4`; scores from different folders
+#   are **not** directly comparable (the 0.5B base model scores 8.05 under
+#   the v3 judge and 5.67 under phi-4)
+# - That is why `final_v4` re-judges the v3 models alongside v4: within this
+#   section every model is scored by the same judge on the same questions
+# - Nine models:
+#   - `base_*`: the untouched Qwen2.5 Instruct model; `_rag` means it gets the
+#     same passages as v4 in its prompt, so the comparison is fair
+#   - `v3_*`: v3 SFT and SFT+DPO, no passages
+#   - `v4_*`: v4 SFT and SFT+DPO, with passages
+# - phi-4 gives four sub scores from 1 to 10 (accuracy, helpfulness,
+#   caution, missing information); **overall** is their mean
+# - **Bootstrap interval**: resample the 200 questions with replacement 2,000
+#   times, recompute the mean each time, and report the middle 95% of those
+#   means; it shows how much the average could move with a different sample
+#   of questions
+
+# %%
+summary = u.load_v4_summary()
+u.plot_overall_scores(summary)
+
+# %% [markdown]
+# - Grey bars are base models, orange is v3, blue is v4
+# - At 0.5B, every tuned model beats both base models by 1.6 to 2.1 points;
+#   passages alone barely help the 0.5B base model (5.67 to 5.75)
+# - At 1.5B, passages help the base model a lot (7.95), and v4 still adds
+#   about half a point (8.38 SFT, 8.47 DPO) with non-overlapping intervals
+# - DPO adds a little on top of SFT at both sizes (0.15 at 0.5B, 0.09 at
+#   1.5B); the intervals overlap, so this gain is small
+
+# %%
+wtl = u.win_tie_loss_table(summary)
+display(wtl)
+u.plot_win_tie_loss(wtl)
+
+# %% [markdown]
+# - Each bar compares a model with the base model of the same size that sees
+#   the same passages, question by question
+# - `base_0.5b` vs `base_0.5b_rag` is an even split (p = 0.59): passages do
+#   not change a 0.5B base model much
+# - All tuned models win far more often than they lose, with tiny sign test
+#   p values; v4 DPO 1.5B wins 131, ties 52 and loses 17
+# - The 1.5B comparison has many more ties: the passage-grounded base is
+#   already decent, so the gap is smaller than at 0.5B
+
+# %%
+display(u.sub_score_table(summary))
+
+# %% [markdown]
+# - Format: mean [95% bootstrap interval]
+# - The largest gains are in caution and helpfulness; v4 DPO 1.5B moves
+#   caution from 7.37 to 8.21 over the passage-grounded base
+# - **Accuracy barely moves at 1.5B** (8.55 base with passages vs 8.62 and
+#   8.65): by the judge's reading, the base model with passages is already
+#   about as accurate; section 10 checks this claim more carefully
+# - Missing information stays below 8 for every model: answers still often
+#   skip details that change the advice, such as income or filing status
+
+# %%
+u.plot_quiz(summary)
+
+# %% [markdown]
+# - The quiz has 30 true or false statements; each model answers in full
+#   text, and phi-4 reads the answer, without seeing the correct label, and
+#   reports whether the answer says true or false; code then compares that
+#   with the label (unlike v3, which read only the first word)
+# - The dashed line is 50%, a coin flip
+# - The 0.5B base model is near chance (43% and 50%); every tuned 0.5B
+#   model reaches 73% to 83%
+# - At 1.5B the base model with passages already gets 93%, and v4 gets 97%
+#   (29 of 30); with 30 statements, one statement is 3.3 points
+# - v3 DPO, re-graded this way, scores 73%: its earlier 20% was mostly a
+#   parsing failure, not lost knowledge
+
+# %%
+display(u.style_table(summary))
+
+# %% [markdown]
+# - **Disclaimer rate**: share of answers with a stock phrase such as
+#   "consult a financial advisor" or "not financial advice"; base models
+#   add one to 53.5% of answers, tuned models to 5% to 13.5%
+# - Tuned answers are shorter (about 260 words vs 300 to 380) and are almost
+#   never cut off by the generation length limit (`truncated_pct`)
+# - The tuned models are cautious in content (risks, conditions, what to
+#   verify) rather than by adding boilerplate
+
+# %% [markdown]
+# ## 10. Fact Check: NLI, a Manual Audit and the Judge
+#
+# - The judge score says v4 is better; does v4 make **fewer factual
+#   errors**? We checked three ways
+# - **NLI check**: for each answer with passages (163 of 200), take the
+#   sentences with numbers, ages, years or negations and run NLI against the
+#   retrieved passages:
+#   - supported: entailment at least 0.8
+#   - contradicted: contradiction at least 0.8 and not supported
+#   - neither: the passages say nothing clear either way (most sentences)
+# - `judge_contradictions_per_answer`: how many contradictions with the
+#   passages phi-4 itself reported
+
+# %%
+display(u.nli_table(summary))
+
+# %% [markdown]
+# - Tuned models have **fewer supported** sentences (about 15% vs 28% for
+#   the base models with passages) and slightly **more contradicted** ones
+#   (14% to 16% vs 10% to 12%)
+# - The judge reports almost no contradictions for v4 (0.02 per answer);
+#   NLI flags many more; who is right? We read the flagged sentences
+
+# %% [markdown]
+# ### Manual audit
+#
+# - For `v4_sft_1.5b` and `base_1.5b_rag`, we sampled 20 NLI "contradicted"
+#   sentences each (seed 42), read them against IRS rules, and labeled each
+#   one `real` (a true factual error) or `false_alarm`
+# - The labels are in `results/manual_audit.csv`
+
+# %%
+audit = u.load_manual_audit()
+display(audit)
+
+# %%
+display(u.audit_summary(audit))
+
+# %% [markdown]
+# - Only 7 of 20 (v4) and 6 of 20 (base) flagged sentences are real errors;
+#   the false alarms are advice, hypotheticals, filler, restated user facts
+#   and correct facts
+# - Estimated real errors per answer = flagged sentences x real share / 200
+#   answers: about **0.16 for v4 vs 0.13 for the base**; with samples of 20,
+#   this is not a meaningful difference
+# - The kinds of errors differ:
+#   - base errors are mostly **outdated limits** stated as current (a
+#     \$6,000 Roth limit, a \$19,500 401(k) limit for 2022)
+#   - v4 errors **invent rules for rarer accounts** (SEP IRA limits, solo
+#     401(k) catch up, recharacterizing a Roth contribution into a SEP)
+# - **The judge missed every real error**: phi-4 reported zero
+#   contradictions on every answer that contains a real error found by hand
+#   (`judge_flags_on_answers_with_real_errors` = 0 for both models)
+# - **Conclusion of the fact check**: v4 is better written, more cautious and
+#   more helpful, but there is no evidence it is more factually accurate than
+#   the base model with passages, and the judge cannot measure this
+
+# %% [markdown]
+# ## 11. Side by Side Answers
+#
+# - Two test questions from `results/final_v4/examples.md`, showing the
+#   first part of each answer, the phi-4 scores and the judge's reason
+# - Models: base 0.5B, v3 DPO 0.5B, v4 SFT 1.5B and v4 DPO 1.5B
+
+# %%
+examples = u.parse_examples_md()
+u.show_side_by_side(examples[1779])
+
+# %% [markdown]
+# - The base 0.5B answer misreads the question and invents a rule (opening a
+#   Roth IRA "after age 59½"); the judge catches it (accuracy 4)
+# - The tuned answers address the real question and recommend a Roth IRA,
+#   in a direct, structured style
+# - They still contain details no passage supports, and the judge gives
+#   accuracy 9 anyway:
+#   - v4 SFT says to open a Roth IRA "within 60 days of starting your new
+#     job", which is not a rule
+#   - v4 SFT offers a solo 401(k) as an option, an account meant for the
+#     self-employed, not for an employee
+# - v4 SFT and v4 DPO share their first paragraph and then diverge: DPO on
+#   one-sentence pairs nudges content, it does not rewrite style
+
+# %%
+u.show_side_by_side(examples[1741])
+
+# %% [markdown]
+# - This is the same person as in the v1 example (credit 520, a payday loan
+#   in collection, 20% into a 401(k))
+# - v1 told them to raise monthly savings by \$5,000; here the base 0.5B
+#   model still suggests saving \$1,000 to \$2,000 a month
+# - v4 DPO puts the collection first and keeps the 401(k) rate, which fits
+#   the question
+# - v3 DPO calls the person's own 20% contribution "your employer's 20%
+#   match", a misreading of the question
+# - The manual audit found a real error from v4 SFT 1.5B here: it advises
+#   lowering "credit utilization" when the problem is a debt in collection
+# - All three tuned answers get accuracy 9 from the judge
+
+# %% [markdown]
+# ## 12. Limitations
+#
+# - **Teacher overlap**: the teacher model saw the source data of our test
+#   questions, so its answers on them may be better than on new questions,
+#   which could inflate scores for models distilled from it
+# - **Judge leniency on facts**: phi-4 missed every real error in the audit;
+#   judge accuracy scores reward fluent, confident text more than correct
+#   facts
+# - **NLI noise**: only about a third of "contradicted" sentences were real
+#   errors, and most sentences are "neither", so NLI rates are a rough signal
+# - **Fact pairs are mostly negations** (450 of 537); few pairs teach dollar
+#   limits, ages or years, which are exactly where the audit found errors
+# - **Small audit**: 20 sentences per model, two models, one reader; the
+#   difference between 0.16 and 0.13 errors per answer is within noise
+# - **Lenient retrieval check**: a reranker threshold of 0.05 lets weakly
+#   related passages through, and 37 test questions get none; NLI then
+#   compares sentences with passages that may not be about the same rule
+# - **Compute**: training ran on shared scavenger GPUs with 24 GB of memory;
+#   to fit 1.5B models with 2,560 token examples we used Adafactor instead of
+#   AdamW and a precomputed DPO reference, so results may differ with the
+#   usual optimizer
+
+# %% [markdown]
+# ## 13. Conclusion
+#
+# ### What worked
+#
+# - **Distillation** gave the biggest gain: SFT on teacher answers raised the
+#   phi-4 score by about 2 points at 0.5B and 0.4 at 1.5B over base models
+#   that see the same passages
+# - **One-sentence fact pairs** made DPO safe: it added a small gain without
+#   copying a template or breaking instruction following, unlike v3 DPO
+# - **Grounding the teacher** in public domain sources gave answers that cite
+#   their passages
+# - **Reading answers by hand** found what every metric missed: reward
+#   hacking in v1, the parsing failure in v3, and the judge's blind spot in v4
+#
+# ### What did not work
+#
+# - Keyword rewards (v1) were hacked; judge labels (v2) gave a gain that did
+#   not replicate
+# - DPO on expert vs base pairs (v3) learned style and broke the quiz format
+# - An LLM reviser (v4 attempt) could not tell relevant evidence from
+#   irrelevant and fixed 1 of 32 answers
+# - v4 is not measurably more factual than the base model with passages
+#
+# ### What we would try next
+#
+# - Build more fact pairs on dollar limits, ages and years, using a table of
+#   current limits by tax year instead of passage text alone
+# - Add the current tax year to the prompt and to the library, so old limits
+#   lose to new ones
+# - Use a fact check in the evaluation that reads the cited passage and the
+#   claim together, and validate it on a larger hand labeled set
+# - Try online preference training (for example GRPO) with an NLI based
+#   reward, checked by hand for new reward hacking

@@ -647,3 +647,394 @@ def free_memory():
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
     except ImportError:
         return None
+
+
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
+V4_MODELS = [
+    "base_0.5b", "base_0.5b_rag", "v3_sft_0.5b", "v3_dpo_0.5b",
+    "v4_sft_0.5b", "v4_dpo_0.5b", "base_1.5b_rag", "v4_sft_1.5b",
+    "v4_dpo_1.5b",
+]
+SUB_SCORES = ["accuracy", "helpfulness", "caution", "missing_info"]
+
+
+def results_path(*parts):
+    return RESULTS_DIR.joinpath(*parts)
+
+
+def sign_test_p(wins, losses):
+    import math
+
+    n = wins + losses
+    k = min(wins, losses)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def v1_v2_table():
+    df = pd.read_csv(results_path("final", "summary.csv"))
+    n = 200
+    out = pd.DataFrame({"model": df["model"]})
+    out["judge_score"] = df["judge_score"]
+    for col, name in [("win", "wins"), ("tie", "ties"), ("loss", "losses")]:
+        out[name] = (df[col + "_vs_base"] * n).round().astype(int)
+    out["sign_test_p"] = [
+        sign_test_p(w, l) if w + l else None
+        for w, l in zip(out["wins"], out["losses"])
+    ]
+    out["disclaimer_pct"] = df["disclaimer_rate"] * 100
+    out["keyword_score"] = df["keyword_caution_score"]
+    out["mean_words"] = df["mean_words"]
+    return out.round(4)
+
+
+def dollar_amounts(text):
+    return re.findall(r"\$\s?[\d,]+(?:\.\d+)?k?", text)
+
+
+def v1_example(question_id, n_chars=500):
+    examples = json.loads(results_path("final", "examples.json").read_text())
+    ex = next(e for e in examples if e["question_id"] == question_id)
+    rows = []
+    for name in ["base", "v1_keyword"]:
+        answer = ex[f"{name}_answer"]
+        rows.append({
+            "model": name,
+            "keyword_score": caution_score(answer),
+            "caution_terms": count_terms(answer, CAUTION_TERMS),
+            "dollar_amounts": ", ".join(dollar_amounts(answer)) or "none",
+            "judge": ex[f"{name}_judge"],
+            "answer_start": answer[:n_chars],
+        })
+    return ex["question"], pd.DataFrame(rows)
+
+
+def v3_table():
+    df = pd.read_csv(results_path("final_v3", "summary.csv"))
+    out = df[["model", "judge_score", "wins", "ties", "losses"]].copy()
+    out["sign_test_p"] = [
+        sign_test_p(w, l) if w + l else None
+        for w, l in zip(df["wins"], df["losses"])
+    ]
+    out["quiz_pct"] = df["quiz_accuracy"] * 100
+    out["quiz_unparsed"] = df["quiz_unparsed"]
+    out["disclaimer_pct"] = df["disclaimer_rate"] * 100
+    out["mean_words"] = df["mean_words"]
+    return out.round(4)
+
+
+def load_train_metrics(stage, size):
+    path = results_path("train_v4", f"{stage}_model_v4_{size}", "metrics.json")
+    return json.loads(path.read_text())
+
+
+def load_log_history(stage, size):
+    path = results_path(
+        "train_v4", f"{stage}_model_v4_{size}", "log_history.json"
+    )
+    return pd.DataFrame(json.loads(path.read_text()))
+
+
+def pair_filter_table():
+    pf = load_train_metrics("sft", "1.5b")["pair_filter"]
+    rows = [
+        {"change_type": k, "pairs_before": v["before"],
+         "pairs_after": v["after"]}
+        for k, v in pf["by_type"].items()
+    ]
+    drops = pd.DataFrame(
+        [{"drop_reason": k, "pairs": v} for k, v in pf["drop_reasons"].items()]
+    )
+    drops["drop_reason"] = drops["drop_reason"].replace(
+        {"dropped": "total dropped"}
+    )
+    return pd.DataFrame(rows), drops
+
+
+def load_pairs():
+    return load_jsonl(results_path("data_v4", "pairs_v4_slim.jsonl"))
+
+
+def load_pair_examples():
+    return load_jsonl(results_path("data_v4", "pairs_v4_examples.jsonl"))
+
+
+def load_pair_checks():
+    return json.loads(results_path("data_v4", "pair_checks.json").read_text())
+
+
+def pair_differs_in_one_sentence(row):
+    chosen = row["chosen"][0]["content"]
+    rejected = row["rejected"][0]["content"]
+    swapped = chosen.replace(
+        row["original_sentence"], row["corrupted_sentence"], 1
+    )
+    return swapped == rejected and chosen != rejected
+
+
+def pair_examples(examples):
+    cols = [
+        "question_id", "corruption_type", "original_sentence",
+        "corrupted_sentence", "entail_before", "entail_after",
+    ]
+    return examples[cols].reset_index(drop=True)
+
+
+def train_eval_table():
+    rows = []
+    keys = {
+        "dpo": ("eval_rewards/accuracies", "eval_loss"),
+        "rm": ("eval_accuracy", "eval_loss"),
+    }
+    for stage, name in [("dpo", "dpo"), ("reward", "rm")]:
+        for size in ["0.5b", "1.5b"]:
+            ev = load_train_metrics(stage, size)["eval"]
+            acc_key, loss_key = keys[name]
+            rows.append({
+                "stage": stage, "size": size,
+                "held_out_accuracy_pct": 100 * ev[acc_key],
+                "held_out_loss": ev[loss_key],
+            })
+    for size in ["0.5b", "1.5b"]:
+        m = load_train_metrics("sft", size)
+        rows.append({
+            "stage": "sft", "size": size,
+            "held_out_accuracy_pct": None,
+            "held_out_loss": None,
+            "train_rows": m["train_rows"],
+            "train_hours": load_log_history("sft", size)[
+                "train_runtime"
+            ].dropna().iloc[-1] / 3600,
+        })
+    return pd.DataFrame(rows).round(3)
+
+
+def plot_training_curves():
+    import matplotlib.pyplot as plt
+
+    panels = [
+        ("sft", "loss", "SFT training loss"),
+        ("dpo", "loss", "DPO training loss"),
+        ("dpo", "rewards/accuracies", "DPO reward accuracy (train)"),
+        ("reward", "accuracy", "Reward model accuracy (train)"),
+    ]
+    fig, axes = plt.subplots(1, 4, figsize=(18, 3.6))
+    for ax, (stage, key, title) in zip(axes, panels):
+        for size in ["0.5b", "1.5b"]:
+            df = load_log_history(stage, size)
+            df = df[df[key].notna()] if key in df else df.iloc[0:0]
+            if "train_runtime" in df:
+                df = df[df["train_runtime"].isna()]
+            ax.plot(df["step"], df[key], label=size, alpha=0.8)
+        ax.set_title(title)
+        ax.set_xlabel("optimizer step")
+        ax.legend()
+    fig.tight_layout()
+    plt.show()
+
+
+def load_v4_summary():
+    df = pd.read_csv(results_path("final_v4", "summary.csv"))
+    df["model"] = pd.Categorical(df["model"], V4_MODELS, ordered=True)
+    return df.sort_values("model").reset_index(drop=True)
+
+
+def model_colors(models):
+    colors = []
+    for m in models:
+        if m.startswith("base"):
+            colors.append("#9e9e9e")
+        elif m.startswith("v3"):
+            colors.append("#e69f00")
+        else:
+            colors.append("#0072b2")
+    return colors
+
+
+def plot_overall_scores(df):
+    import matplotlib.pyplot as plt
+
+    models = df["model"].astype(str)
+    err = [df["overall_mean"] - df["overall_lo"],
+           df["overall_hi"] - df["overall_mean"]]
+    fig, ax = plt.subplots(figsize=(11, 4))
+    ax.bar(models, df["overall_mean"], yerr=err, capsize=4,
+           color=model_colors(models))
+    for i, (v, hi) in enumerate(zip(df["overall_mean"], df["overall_hi"])):
+        ax.text(i, hi + 0.15, f"{v:.2f}", ha="center", fontsize=9)
+    ax.set_ylim(0, 10)
+    ax.set_ylabel("phi-4 overall score (1 to 10)")
+    ax.set_title("Overall judge score, 200 test questions, 95% bootstrap CI")
+    ax.tick_params(axis="x", rotation=30)
+    fig.tight_layout()
+    plt.show()
+
+
+def win_tie_loss_table(df):
+    sub = df[df["vs_rag_base_wins"].notna()].copy()
+    out = pd.DataFrame({
+        "model": sub["model"].astype(str),
+        "compared_with": sub["vs_rag_base"],
+        "wins": sub["vs_rag_base_wins"].astype(int),
+        "ties": sub["vs_rag_base_ties"].astype(int),
+        "losses": sub["vs_rag_base_losses"].astype(int),
+        "sign_test_p": sub["vs_rag_base_p"],
+    })
+    return out.reset_index(drop=True)
+
+
+def plot_win_tie_loss(wtl):
+    import matplotlib.pyplot as plt
+
+    totals = wtl[["wins", "ties", "losses"]].sum(axis=1)
+    fig, ax = plt.subplots(figsize=(10, 3.8))
+    left = pd.Series(0.0, index=wtl.index)
+    colors = {"wins": "#009e73", "ties": "#cccccc", "losses": "#d55e00"}
+    for col in ["wins", "ties", "losses"]:
+        share = 100 * wtl[col] / totals
+        ax.barh(wtl["model"], share, left=left, color=colors[col], label=col)
+        for i, (s, l) in enumerate(zip(share, left)):
+            if s > 6:
+                ax.text(l + s / 2, i, f"{wtl[col].iloc[i]}", ha="center",
+                        va="center", fontsize=9)
+        left += share
+    ax.invert_yaxis()
+    ax.set_xlabel("% of test questions")
+    ax.set_title("Per question result vs the same size base model with "
+                 "passages")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=3)
+    fig.tight_layout()
+    plt.show()
+
+
+def sub_score_table(df):
+    out = pd.DataFrame({"model": df["model"].astype(str)})
+    for s in ["overall"] + SUB_SCORES:
+        out[s] = [
+            f"{m:.2f} [{lo:.2f}, {hi:.2f}]"
+            for m, lo, hi in zip(df[f"{s}_mean"], df[f"{s}_lo"],
+                                 df[f"{s}_hi"])
+        ]
+    return out
+
+
+def plot_quiz(df):
+    import matplotlib.pyplot as plt
+
+    models = df["model"].astype(str)
+    fig, ax = plt.subplots(figsize=(11, 3.6))
+    ax.bar(models, df["quiz_pct"], color=model_colors(models))
+    for i, v in enumerate(df["quiz_pct"]):
+        ax.text(i, v + 1.5, f"{v:.0f}%", ha="center", fontsize=9)
+    ax.axhline(50, color="black", lw=0.8, ls="--")
+    ax.set_ylim(0, 105)
+    ax.set_ylabel("% of 30 statements correct")
+    ax.set_title("True or false quiz, graded by the judge on full answers")
+    ax.tick_params(axis="x", rotation=30)
+    fig.tight_layout()
+    plt.show()
+
+
+def style_table(df):
+    out = df[["model", "disclaimer_rate", "mean_words",
+              "truncated_rate"]].copy()
+    out["model"] = out["model"].astype(str)
+    out["disclaimer_pct"] = 100 * out.pop("disclaimer_rate")
+    out["truncated_pct"] = 100 * out.pop("truncated_rate")
+    return out.round(1)
+
+
+def nli_table(df):
+    out = pd.DataFrame({"model": df["model"].astype(str)})
+    out["checked_sentences_per_answer"] = df["nli_candidates_per_answer"]
+    out["supported_pct"] = df["nli_supported_pct"]
+    out["contradicted_pct"] = df["nli_contradicted_pct"]
+    out["neither_pct"] = df["nli_neither_pct"]
+    out["judge_contradictions_per_answer"] = df["judge_contradictions_mean"]
+    return out.round(2)
+
+
+def nli_flag_counts(model):
+    rows = load_jsonl(results_path("final_v4", f"nli_{model}.jsonl"))
+    return {
+        "model": model,
+        "answers": len(rows),
+        "answers_with_passages": int(rows["has_passages"].sum()),
+        "nli_contradicted": int(rows["n_contradicted"].sum()),
+    }
+
+
+def load_manual_audit():
+    return pd.read_csv(results_path("manual_audit.csv"), keep_default_na=False)
+
+
+def audit_summary(audit):
+    rows = []
+    for model, sub in audit.groupby("model", sort=False):
+        counts = nli_flag_counts(model)
+        real = int((sub["label"] == "real").sum())
+        precision = real / len(sub)
+        judge = load_jsonl(results_path("final_v4", f"judge_{model}.jsonl"))
+        real_ids = set(sub.loc[sub["label"] == "real", "question_id"])
+        judged = judge[judge["question_id"].isin(real_ids)]
+        rows.append({
+            "model": model,
+            "nli_flagged": counts["nli_contradicted"],
+            "audited": len(sub),
+            "real_errors": real,
+            "real_share_pct": 100 * precision,
+            "est_real_errors_per_answer":
+                counts["nli_contradicted"] * precision / counts["answers"],
+            "judge_contradictions_per_answer":
+                judge["contradictions"].mean(),
+            "judge_flags_on_answers_with_real_errors":
+                int(judged["contradictions"].sum()),
+        })
+    return pd.DataFrame(rows).round(3)
+
+
+def parse_examples_md(path=None):
+    import html
+
+    path = path or results_path("final_v4", "examples.md")
+    text = Path(path).read_text()
+    out = {}
+    for block in re.split(r"\n## Question ", text)[1:]:
+        qid = int(block.split("\n", 1)[0])
+        question = block.split("\n", 1)[1].split("\nPassages kept:")[0].strip()
+        kept = int(re.search(r"Passages kept: (\d+)", block).group(1))
+        heads = re.findall(r"<th>(.*?)</th>", block)
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", block, re.DOTALL)
+        rows = []
+        for model, cell in zip(heads, cells):
+            m = re.match(r"<b>(.*?)</b><br><i>(.*?)</i><br><br>(.*)", cell,
+                         re.DOTALL)
+            answer = html.unescape(m.group(3).replace("<br>", "\n"))
+            rows.append({
+                "model": model,
+                "scores": m.group(1),
+                "judge_reason": html.unescape(m.group(2)),
+                "answer": answer.strip(),
+            })
+        out[qid] = {"question": question, "passages_kept": kept,
+                    "answers": pd.DataFrame(rows)}
+    return out
+
+
+def show_side_by_side(example, n_chars=700, width=80):
+    import textwrap
+
+    print(textwrap.fill(example["question"][:600], width))
+    print(f"\nPassages kept: {example['passages_kept']}")
+    print("Scores: overall / accuracy / helpfulness / caution / missing info")
+    for _, row in example["answers"].iterrows():
+        print("\n" + "=" * width)
+        print(f"{row['model']}  |  {row['scores']}")
+        print(textwrap.fill("Judge: " + row["judge_reason"], width))
+        print("-" * width)
+        body = row["answer"][:n_chars]
+        for para in body.split("\n"):
+            if para.strip():
+                print(textwrap.fill(para, width))
+        if len(row["answer"]) > n_chars:
+            print("[...]")
