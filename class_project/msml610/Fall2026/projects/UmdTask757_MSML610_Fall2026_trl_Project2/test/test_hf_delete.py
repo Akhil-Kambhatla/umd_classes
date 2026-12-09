@@ -68,6 +68,8 @@ def test_delete_one_model_keeps_the_other(tmp_path):
         assert Path(path).read_text() == data
     assert (hub / "blobs" / "aa" / ".lock").exists()
     assert not (tmp_path / "xet").exists()
+    assert "freeing 3.0K from org/a" in res.stdout
+    assert "org/b" not in res.stdout
     assert "removed 2 orphaned blob files, 0.00 GB" in res.stdout
     assert ("skipped 0 orphaned blob files modified in the last 2 hours"
             in res.stdout)

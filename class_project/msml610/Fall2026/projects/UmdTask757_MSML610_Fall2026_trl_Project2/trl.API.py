@@ -453,6 +453,19 @@ print("peak memory so far (MB)=", utils.free_memory())
 #   - Several functions can be combined
 # - KL control: `beta` adds a penalty for drifting away from the reference model
 #   - The policy cannot exploit the reward with gibberish
+# - The same three RL objects on a 4x3 grid world, in the L12 notebooks:
+#   - **Policy**: [L12_01][l12_01] Cell 2.4 extracts the optimal policy and
+#     Part 3 improves a policy step by step
+#     - Here the policy is the language model itself
+#   - **Reward**: [L12_01][l12_01] Cell 1.4 defines the reward per step and the
+#     discounted return
+#     - Here the reward is `caution_reward` plus `length_reward`
+#   - **Value**: [L12_01][l12_01] Cells 2.1 to 2.3 compute state values with the
+#     Bellman equation, and [L12_02][l12_02] does the same with Gymnasium
+#     - GRPO replaces a learned value with the group average reward
+#
+# [l12_01]: ../../../../../msml610/tutorials/L12_reinforcement_learning/L12_01_gridworld_4x3.ipynb
+# [l12_02]: ../../../../../msml610/tutorials/L12_reinforcement_learning/L12_02_gridworld_4x3_gymnasium.ipynb
 
 # %% [markdown]
 # ## Cell 5.1: The `GRPOConfig` interface
@@ -551,6 +564,11 @@ print("peak memory so far (MB)=", utils.free_memory())
 #   - The spec's PPO comparison is done conceptually here
 #   - Older TRL releases shipped it, which is why the version must be pinned in
 #     the Docker container
+# - The Fall2025 project [UmdTask_43][task43] trained with the old
+#   `PPOTrainer.step(queries, responses, rewards)` loop, which `trl==1.19.0`
+#   no longer has
+#
+# [task43]: ../../../Fall2025/projects/UmdTask_43_Fall2025_trl_Dialogue_System_Enhancement
 # - Why GRPO replaced it for most uses:
 #
 # | | PPO | GRPO |
@@ -572,6 +590,10 @@ print('hasattr(trl, "PPOTrainer")=', hasattr(trl, "PPOTrainer"))
 # %% [markdown]
 # - `trlx` (CarperAI) was an earlier library for RLHF at scale
 #   - It is no longer actively maintained
+# - The Fall2025 project [UmdTask18][task18] used `trlx` with its own DPO
+#   trainer and a `reward_fn` that scores generated summaries
+#
+# [task18]: ../../../Fall2025/projects/UmdTask18_Fall2025_trlx_Automated_Text_Summarization_with_Feedback_Loop
 #
 # | | TRL | trlx |
 # |---|---|---|

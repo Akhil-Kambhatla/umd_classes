@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import shutil
 import sys
@@ -10,15 +11,29 @@ MIN_AGE_SECONDS = 2 * 3600
 
 
 def delete_models(hub, targets):
+    """
+    Delete every cached revision of the target repos.
+
+    `HFCacheInfo.delete_revisions` matches bare commit hashes against all
+    cached repos and stops at the first hit, so a hash shared by two repos
+    (for example a duplicated Hub repo) can delete the wrong one. Each target
+    repo is therefore deleted through a cache view that holds only that repo.
+
+    :param hub: path of the Hugging Face hub cache
+    :param targets: repo ids to delete, e.g. `{"org/a"}`
+    """
     info = scan_cache_dir(hub)
-    hashes = [rev.commit_hash for repo in info.repos
-              if repo.repo_id in targets for rev in repo.revisions]
-    if hashes:
-        strategy = info.delete_revisions(*hashes)
-        print("freeing", strategy.expected_freed_size_str, flush=True)
-        strategy.execute()
-    else:
+    repos = sorted((repo for repo in info.repos if repo.repo_id in targets),
+                   key=lambda repo: (repo.repo_id, repo.repo_type))
+    if not repos:
         print("no cached revisions found for", sorted(targets), flush=True)
+    for repo in repos:
+        view = dataclasses.replace(info, repos=frozenset([repo]))
+        hashes = [rev.commit_hash for rev in repo.revisions]
+        strategy = view.delete_revisions(*hashes)
+        print("freeing", strategy.expected_freed_size_str, "from",
+              repo.repo_id, flush=True)
+        strategy.execute()
 
 
 def linked_paths(hub):

@@ -1,14 +1,67 @@
+"""
+Utilities for the v4 retrieval and fact pair pipeline.
+
+The cluster scripts and the tests import this module; the notebooks do not.
+The functions follow the pipeline stages:
+
+- Library: polite crawler, chunking and deduplication
+  (`cluster/build_corpus.py`)
+- Retrieval: BM25 plus dense search with a reranker (`cluster/build_index.py`
+  and the `retrieve` stages)
+- Revise and gate: the LLM reviser and gatekeeper (failed attempt)
+- Write: grounded teacher answers
+- Verify and corrupt: NLI checked sentences and one-fact corruptions
+
+Import as:
+
+import rag_utils as r
+"""
+
 import hashlib
 import json
 import re
 import time
 import urllib.robotparser
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import pandas as pd
 
+try:
+    import helpers.hdbg as hdbg
+except ImportError:
+    hdbg = None
+
+
+# #############################################################################
+# Setup: assertions
+# #############################################################################
+
+
+def _dassert(cond: Any, msg: str, *args: Any) -> None:
+    """
+    Check a condition with `hdbg.dassert()`, or without `helpers`.
+
+    :param cond: condition that must hold
+    :param msg: message format used when it does not hold
+    :param args: values for the message format
+    :return: None
+    """
+    if hdbg is None:
+        if not cond:
+            raise AssertionError(msg % args)
+    else:
+        hdbg.dassert(cond, msg, *args)
+
+
+# #############################################################################
+# Library: polite crawler (cluster/build_corpus.py)
+# #############################################################################
+
+
 USER_AGENT = "Mozilla/5.0 (compatible; msml610-research-crawler)"
+
 
 IRS_PUBS = {
     "p590a": "Pub 590-A Contributions to IRAs",
@@ -25,13 +78,17 @@ IRS_PUBS = {
     "p17": "Pub 17 Your Federal Income Tax",
 }
 
+
 CRAWL_SOURCES = [
     {
         "source": "CFPB",
         "license": "US government work (public domain)",
         "seeds": [
             "https://www.consumerfinance.gov/consumer-tools/fraud/",
-            "https://www.consumerfinance.gov/consumer-tools/credit-reports-and-scores/",
+            (
+                "https://www.consumerfinance.gov/consumer-tools/"
+                "credit-reports-and-scores/"
+            ),
             "https://www.consumerfinance.gov/consumer-tools/debt-collection/",
             "https://www.consumerfinance.gov/consumer-tools/credit-cards/",
             "https://www.consumerfinance.gov/consumer-tools/student-loans/",
@@ -49,10 +106,16 @@ CRAWL_SOURCES = [
         "source": "US Department of Labor EBSA",
         "license": "US government work (public domain)",
         "seeds": [
-            "https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/resource-center/publications"
+            (
+                "https://www.dol.gov/agencies/ebsa/about-ebsa/"
+                "our-activities/resource-center/publications"
+            )
         ],
         "prefixes": [
-            "https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/resource-center/publications/"
+            (
+                "https://www.dol.gov/agencies/ebsa/about-ebsa/"
+                "our-activities/resource-center/publications/"
+            )
         ],
         "max_pages": 80,
     },
@@ -76,7 +139,18 @@ CRAWL_SOURCES = [
 
 
 class PoliteFetcher:
-    def __init__(self, delay=1.0, timeout=30):
+    """
+    Fetch web pages while obeying `robots.txt` and a delay between requests.
+    """
+
+    def __init__(self, delay: float = 1.0, timeout: int = 30) -> None:
+        """
+        Open an HTTP session with the research crawler user agent.
+
+        :param delay: smallest number of seconds between two requests
+        :param timeout: request timeout in seconds
+        :return: None
+        """
         import requests
 
         self.session = requests.Session()
@@ -84,7 +158,13 @@ class PoliteFetcher:
         self.delay, self.timeout = delay, timeout
         self.robots, self.last = {}, 0.0
 
-    def allowed(self, url):
+    def allowed(self, url: str) -> bool:
+        """
+        Check `robots.txt` of the site, read once per site.
+
+        :param url: page to fetch
+        :return: whether the crawler may fetch the page
+        """
         root = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
         if root not in self.robots:
             rp = urllib.robotparser.RobotFileParser()
@@ -96,7 +176,14 @@ class PoliteFetcher:
             self.robots[root] = rp
         return self.robots[root].can_fetch(USER_AGENT, url)
 
-    def get(self, url):
+    def get(self, url: str) -> Optional[str]:
+        """
+        Fetch an HTML page if allowed, waiting for the delay first.
+
+        :param url: page to fetch
+        :return: HTML text, or `None` when the page is blocked, fails or is
+            not HTML
+        """
         if not self.allowed(url):
             return None
         wait = self.delay - (time.time() - self.last)
@@ -114,7 +201,14 @@ class PoliteFetcher:
         return r.text
 
 
-def html_to_markdown(html, url):
+def html_to_markdown(html: str, url: str) -> str:
+    """
+    Extract the main text of a page as markdown with `trafilatura`.
+
+    :param html: HTML of the page
+    :param url: page URL
+    :return: markdown text, empty when nothing is extracted
+    """
     import trafilatura
 
     md = trafilatura.extract(
@@ -129,12 +223,26 @@ def html_to_markdown(html, url):
     return md or ""
 
 
-def page_title(html):
+def page_title(html: str) -> str:
+    """
+    Get the `<title>` of a page.
+
+    :param html: HTML of the page
+    :return: title with whitespace collapsed, empty when missing
+    """
     m = re.search(r"<title[^>]*>(.*?)</title>", html, re.DOTALL | re.IGNORECASE)
     return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
 
 
-def extract_links(html, base, prefixes):
+def extract_links(html: str, base: str, prefixes: List[str]) -> Set[str]:
+    """
+    Find links of a page that start with one of the allowed prefixes.
+
+    :param html: HTML of the page
+    :param base: page URL, to resolve relative links
+    :param prefixes: allowed URL prefixes
+    :return: absolute links without query strings or anchors
+    """
     links = set()
     for href in re.findall(r'href="([^"#]+)"', html):
         u = urljoin(base, href).split("?")[0]
@@ -143,7 +251,19 @@ def extract_links(html, base, prefixes):
     return links
 
 
-def crawl_source(spec, fetcher, out_dir):
+def crawl_source(
+    spec: Dict[str, Any], fetcher: PoliteFetcher, out_dir: str
+) -> int:
+    """
+    Crawl one source breadth first and save each page as JSON.
+
+    Pages with fewer than 80 words of text are skipped.
+
+    :param spec: one entry of `CRAWL_SOURCES`
+    :param fetcher: polite fetcher
+    :param out_dir: folder that gets a `pages/` subfolder
+    :return: number of pages saved
+    """
     out = Path(out_dir) / "pages"
     out.mkdir(parents=True, exist_ok=True)
     queue, seen, n = list(spec["seeds"]), set(), 0
@@ -172,7 +292,17 @@ def crawl_source(spec, fetcher, out_dir):
     return n
 
 
-def fetch_irs(fetcher, out_dir, pubs=IRS_PUBS):
+def fetch_irs(
+    fetcher: PoliteFetcher, out_dir: str, pubs: Dict[str, str] = IRS_PUBS
+) -> int:
+    """
+    Fetch IRS publications and save each one as JSON.
+
+    :param fetcher: polite fetcher
+    :param out_dir: folder that gets a `pages/` subfolder
+    :param pubs: publication code to title
+    :return: number of publications saved
+    """
     out = Path(out_dir) / "pages"
     out.mkdir(parents=True, exist_ok=True)
     n = 0
@@ -194,180 +324,6 @@ def fetch_irs(fetcher, out_dir, pubs=IRS_PUBS):
     return n
 
 
-def load_pages(out_dir):
-    return [
-        json.loads(p.read_text())
-        for p in sorted((Path(out_dir) / "pages").glob("*.json"))
-    ]
-
-
-GENERIC_HEADINGS = re.compile(
-    r"^(introduction|future developments|what.s new|reminders|appendices)$",
-    re.IGNORECASE,
-)
-HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
-TIME_SENSITIVE = re.compile(r"\$\s?\d[\d,]*|\b(19|20)\d{2}\b")
-
-
-def split_sections(md):
-    sections, path, buf = [], [], []
-    for line in md.splitlines():
-        m = HEADING.match(line.strip())
-        if m:
-            if buf:
-                sections.append((list(path), "\n".join(buf).strip()))
-                buf = []
-            level, text = len(m.group(1)), m.group(2).strip().strip("*")
-            path = path[: level - 1] + [text]
-        else:
-            buf.append(line)
-    if buf:
-        sections.append((list(path), "\n".join(buf).strip()))
-    return [(p, t) for p, t in sections if t]
-
-
-def split_blocks(text):
-    blocks, cur, in_table = [], [], False
-    for line in text.splitlines():
-        is_table = line.strip().startswith("|")
-        is_item = bool(re.match(r"^\s*([-*+]|\d+\.)\s", line))
-        if not line.strip():
-            if cur and not in_table:
-                blocks.append("\n".join(cur))
-                cur = []
-            continue
-        if cur and in_table and not is_table:
-            blocks.append("\n".join(cur))
-            cur = []
-        in_table = is_table
-        if (
-            is_item
-            and cur
-            and not re.match(r"^\s*([-*+]|\d+\.)\s", cur[-1])
-            and not in_table
-        ):
-            blocks.append("\n".join(cur))
-            cur = []
-        cur.append(line)
-    if cur:
-        blocks.append("\n".join(cur))
-    return blocks
-
-
-def words(t):
-    return len(t.split())
-
-
-def pack_blocks(blocks, target=300, max_words=450, overlap=40):
-    chunks, cur = [], []
-    for b in blocks:
-        bw = words(b)
-        if bw > max_words and not b.lstrip().startswith("|"):
-            sentences = re.split(r"(?<=[.!?])\s+", b)
-            parts, part = [], []
-            for s in sentences:
-                if words(" ".join(part + [s])) > target and part:
-                    parts.append(" ".join(part))
-                    part = []
-                part.append(s)
-            if part:
-                parts.append(" ".join(part))
-            for p in parts:
-                if cur:
-                    chunks.append("\n\n".join(cur))
-                    cur = []
-                chunks.append(p)
-            continue
-        if cur and words("\n\n".join(cur + [b])) > target:
-            chunks.append("\n\n".join(cur))
-            tail = (
-                " ".join("\n\n".join(cur).split()[-overlap:]) if overlap else ""
-            )
-            cur = [tail] if tail and not b.lstrip().startswith("|") else []
-        cur.append(b)
-    if cur:
-        chunks.append("\n\n".join(cur))
-    return [c for c in chunks if words(c) >= 25 and not is_link_list(c)]
-
-
-def is_link_list(text):
-    w = max(words(text), 1)
-    return text.count("?") / w > 0.04 and text.count(".") / w < 0.03
-
-
-def chunk_page(page, target=300, max_words=450, overlap=40, min_section=60):
-    sections = split_sections(page["markdown"])
-    merged = []
-    for path, text in sections:
-        if (
-            merged
-            and words(text) < min_section
-            and merged[-1][0][:1] == path[:1]
-        ):
-            merged[-1] = (merged[-1][0], merged[-1][1] + "\n\n" + text)
-        else:
-            merged.append((path, text))
-    out = []
-    for path, text in merged:
-        clean = [
-            p
-            for i, p in enumerate(path)
-            if p
-            and p != page["title"]
-            and (i == len(path) - 1 or not GENERIC_HEADINGS.match(p))
-        ]
-        crumb = " > ".join([page["title"]] + clean[-3:])
-        for body in pack_blocks(split_blocks(text), target, max_words, overlap):
-            out.append(
-                {
-                    "source": page["source"],
-                    "license": page["license"],
-                    "url": page["url"],
-                    "title": page["title"],
-                    "section": " > ".join(path),
-                    "header": f"[{page['source']}: {crumb}]",
-                    "text": body.strip(),
-                    "time_sensitive": bool(TIME_SENSITIVE.search(body)),
-                }
-            )
-    return out
-
-
-def normalize(t):
-    return re.sub(r"\W+", " ", t.lower()).strip()
-
-
-def dedupe_chunks(chunks, near_threshold=0.92):
-    from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.metrics.pairwise import cosine_similarity
-
-    seen, unique = set(), []
-    for c in chunks:
-        h = hashlib.md5(normalize(c["text"]).encode()).hexdigest()
-        if h not in seen:
-            seen.add(h)
-            unique.append(c)
-    if len(unique) < 2:
-        return unique
-    X = TfidfVectorizer(min_df=1).fit_transform([c["text"] for c in unique])
-    keep = [True] * len(unique)
-    for i in range(len(unique) - 1):
-        if not keep[i]:
-            continue
-        sims = cosine_similarity(X[i], X[i + 1 :]).ravel()
-        for j in (sims > near_threshold).nonzero()[0]:
-            keep[i + 1 + j] = False
-    return [c for c, k in zip(unique, keep) if k]
-
-
-def build_chunks(pages, **kwargs):
-    chunks = [c for p in pages for c in chunk_page(p, **kwargs)]
-    chunks = dedupe_chunks(chunks)
-    for i, c in enumerate(chunks):
-        c["chunk_id"] = i
-    return pd.DataFrame(chunks)
-
-
 IRS_SKIP = re.compile(
     r"how to get tax help|^index|access your tax information|comments and "
     r"suggestions|getting answers|ordering tax|irs social media|taxpayer "
@@ -376,7 +332,16 @@ IRS_SKIP = re.compile(
 )
 
 
-def irs_html_to_markdown(html):
+def irs_html_to_markdown(html: str) -> str:
+    """
+    Convert an IRS publication page to markdown with headings and tables.
+
+    Sections about tax help, ordering forms and similar boilerplate
+    (`IRS_SKIP`) are dropped.
+
+    :param html: HTML of the publication
+    :return: markdown text
+    """
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html, "html.parser")
@@ -426,24 +391,333 @@ def irs_html_to_markdown(html):
     return "\n".join(lines)
 
 
+def load_pages(out_dir: str) -> List[Dict[str, Any]]:
+    """
+    Load the saved pages.
+
+    :param out_dir: folder with a `pages/` subfolder
+    :return: one record per page, sorted by file name
+    """
+    return [
+        json.loads(p.read_text())
+        for p in sorted((Path(out_dir) / "pages").glob("*.json"))
+    ]
+
+
+# #############################################################################
+# Library: chunking and deduplication (cluster/build_corpus.py)
+# #############################################################################
+
+
+GENERIC_HEADINGS = re.compile(
+    r"^(introduction|future developments|what.s new|reminders|appendices)$",
+    re.IGNORECASE,
+)
+
+
+HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+
+
+TIME_SENSITIVE = re.compile(r"\$\s?\d[\d,]*|\b(19|20)\d{2}\b")
+
+
+def split_sections(md: str) -> List[Tuple[List[str], str]]:
+    """
+    Split markdown into sections under their heading path.
+
+    E.g., a "# A" line, a "## B" line and a "text" line give
+    `[(["A", "B"], "text")]`.
+
+    :param md: markdown text
+    :return: heading path and body of each non-empty section
+    """
+    sections, path, buf = [], [], []
+    for line in md.splitlines():
+        m = HEADING.match(line.strip())
+        if m:
+            if buf:
+                sections.append((list(path), "\n".join(buf).strip()))
+                buf = []
+            level, text = len(m.group(1)), m.group(2).strip().strip("*")
+            path = path[: level - 1] + [text]
+        else:
+            buf.append(line)
+    if buf:
+        sections.append((list(path), "\n".join(buf).strip()))
+    return [(p, t) for p, t in sections if t]
+
+
+def split_blocks(text: str) -> List[str]:
+    """
+    Split a section body into paragraphs, lists and tables.
+
+    :param text: section body
+    :return: blocks in order
+    """
+    blocks, cur, in_table = [], [], False
+    for line in text.splitlines():
+        is_table = line.strip().startswith("|")
+        is_item = bool(re.match(r"^\s*([-*+]|\d+\.)\s", line))
+        if not line.strip():
+            if cur and not in_table:
+                blocks.append("\n".join(cur))
+                cur = []
+            continue
+        if cur and in_table and not is_table:
+            blocks.append("\n".join(cur))
+            cur = []
+        in_table = is_table
+        if (
+            is_item
+            and cur
+            and not re.match(r"^\s*([-*+]|\d+\.)\s", cur[-1])
+            and not in_table
+        ):
+            blocks.append("\n".join(cur))
+            cur = []
+        cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks
+
+
+def words(t: str) -> int:
+    """
+    Count the words of a text, split on whitespace.
+
+    :param t: text to count
+    :return: number of words
+    """
+    return len(t.split())
+
+
+def pack_blocks(
+    blocks: List[str],
+    target: int = 300,
+    max_words: int = 450,
+    overlap: int = 40,
+) -> List[str]:
+    """
+    Pack blocks into chunks of about `target` words.
+
+    - Blocks longer than `max_words` (except tables) are split at sentence
+      ends
+    - A new chunk starts with the last `overlap` words of the previous one,
+      unless it starts with a table
+    - Chunks under 25 words and link lists are dropped
+
+    :param blocks: output of `split_blocks()`
+    :param target: words per chunk to aim for
+    :param max_words: longest block kept whole
+    :param overlap: words carried over between chunks
+    :return: chunk texts
+    """
+    chunks, cur = [], []
+    for b in blocks:
+        bw = words(b)
+        if bw > max_words and not b.lstrip().startswith("|"):
+            sentences = re.split(r"(?<=[.!?])\s+", b)
+            parts, part = [], []
+            for s in sentences:
+                if words(" ".join(part + [s])) > target and part:
+                    parts.append(" ".join(part))
+                    part = []
+                part.append(s)
+            if part:
+                parts.append(" ".join(part))
+            for p in parts:
+                if cur:
+                    chunks.append("\n\n".join(cur))
+                    cur = []
+                chunks.append(p)
+            continue
+        if cur and words("\n\n".join(cur + [b])) > target:
+            chunks.append("\n\n".join(cur))
+            tail = (
+                " ".join("\n\n".join(cur).split()[-overlap:]) if overlap else ""
+            )
+            cur = [tail] if tail and not b.lstrip().startswith("|") else []
+        cur.append(b)
+    if cur:
+        chunks.append("\n\n".join(cur))
+    return [c for c in chunks if words(c) >= 25 and not is_link_list(c)]
+
+
+def is_link_list(text: str) -> bool:
+    """
+    Detect a chunk that is mostly a list of question links.
+
+    :param text: chunk text
+    :return: whether the text has many "?" and few "."
+    """
+    w = max(words(text), 1)
+    return text.count("?") / w > 0.04 and text.count(".") / w < 0.03
+
+
+def chunk_page(
+    page: Dict[str, Any],
+    target: int = 300,
+    max_words: int = 450,
+    overlap: int = 40,
+    min_section: int = 60,
+) -> List[Dict[str, Any]]:
+    """
+    Split a page into chunks with a breadcrumb header.
+
+    Sections shorter than `min_section` words are merged into the previous
+    section with the same top heading.
+
+    :param page: one record of `load_pages()`
+    :param target: words per chunk to aim for
+    :param max_words: longest block kept whole
+    :param overlap: words carried over between chunks
+    :param min_section: shortest section kept on its own
+    :return: one record per chunk with source, license, URL, title, section,
+        header, text and a `time_sensitive` flag (dollar amounts or years)
+    """
+    sections = split_sections(page["markdown"])
+    merged = []
+    for path, text in sections:
+        if (
+            merged
+            and words(text) < min_section
+            and merged[-1][0][:1] == path[:1]
+        ):
+            merged[-1] = (merged[-1][0], merged[-1][1] + "\n\n" + text)
+        else:
+            merged.append((path, text))
+    out = []
+    for path, text in merged:
+        clean = [
+            p
+            for i, p in enumerate(path)
+            if p
+            and p != page["title"]
+            and (i == len(path) - 1 or not GENERIC_HEADINGS.match(p))
+        ]
+        crumb = " > ".join([page["title"]] + clean[-3:])
+        for body in pack_blocks(split_blocks(text), target, max_words, overlap):
+            out.append(
+                {
+                    "source": page["source"],
+                    "license": page["license"],
+                    "url": page["url"],
+                    "title": page["title"],
+                    "section": " > ".join(path),
+                    "header": f"[{page['source']}: {crumb}]",
+                    "text": body.strip(),
+                    "time_sensitive": bool(TIME_SENSITIVE.search(body)),
+                }
+            )
+    return out
+
+
+def normalize(t: str) -> str:
+    """
+    Lower case a text and replace runs of non-word characters with a space.
+
+    :param t: text
+    :return: normalized text
+    """
+    return re.sub(r"\W+", " ", t.lower()).strip()
+
+
+def dedupe_chunks(
+    chunks: List[Dict[str, Any]], near_threshold: float = 0.92
+) -> List[Dict[str, Any]]:
+    """
+    Drop exact duplicate chunks, then near duplicates by TF-IDF similarity.
+
+    :param chunks: chunk records
+    :param near_threshold: cosine similarity above which a later chunk is
+        dropped
+    :return: the kept chunks, in order
+    """
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics.pairwise import cosine_similarity
+
+    seen, unique = set(), []
+    for c in chunks:
+        h = hashlib.md5(normalize(c["text"]).encode()).hexdigest()
+        if h not in seen:
+            seen.add(h)
+            unique.append(c)
+    if len(unique) < 2:
+        return unique
+    X = TfidfVectorizer(min_df=1).fit_transform([c["text"] for c in unique])
+    keep = [True] * len(unique)
+    for i in range(len(unique) - 1):
+        if not keep[i]:
+            continue
+        sims = cosine_similarity(X[i], X[i + 1 :]).ravel()
+        for j in (sims > near_threshold).nonzero()[0]:
+            keep[i + 1 + j] = False
+    return [c for c, k in zip(unique, keep) if k]
+
+
+def build_chunks(pages: List[Dict[str, Any]], **kwargs: Any) -> pd.DataFrame:
+    """
+    Chunk all pages, deduplicate and number the chunks.
+
+    :param pages: output of `load_pages()`
+    :param kwargs: `chunk_page()` arguments
+    :return: one row per chunk with a `chunk_id`
+    """
+    chunks = [c for p in pages for c in chunk_page(p, **kwargs)]
+    chunks = dedupe_chunks(chunks)
+    for i, c in enumerate(chunks):
+        c["chunk_id"] = i
+    return pd.DataFrame(chunks)
+
+
+# #############################################################################
+# Retrieval: hybrid search, reranking and passages
+# #############################################################################
+
+
 EMBED_MODEL = "BAAI/bge-base-en-v1.5"
+
+
 RERANK_MODEL = "BAAI/bge-reranker-base"
+
+
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 
-def tokenize(text):
+def tokenize(text: str) -> List[str]:
+    """
+    Tokenize a text for BM25, keeping forms such as "401(k)" together.
+
+    :param text: text
+    :return: lower case tokens
+    """
     return re.findall(r"[a-z0-9]+(?:\([a-z0-9]+\))?", text.lower())
 
 
 class Retriever:
+    """
+    Hybrid retriever: BM25 and dense embeddings fused with reciprocal rank
+    fusion, then reranked by a cross-encoder.
+    """
+
     def __init__(
         self,
-        chunks,
-        embeddings=None,
-        embed_model=EMBED_MODEL,
-        rerank_model=RERANK_MODEL,
-        device=None,
-    ):
+        chunks: pd.DataFrame,
+        embeddings: Optional[Any] = None,
+        embed_model: str = EMBED_MODEL,
+        rerank_model: Optional[str] = RERANK_MODEL,
+        device: Optional[str] = None,
+    ) -> None:
+        """
+        Build the BM25 index and load or compute the chunk embeddings.
+
+        :param chunks: output of `build_chunks()`
+        :param embeddings: saved chunk embeddings (computed when `None`)
+        :param embed_model: sentence embedding model
+        :param rerank_model: cross-encoder model (no reranking when empty)
+        :param device: torch device
+        :return: None
+        """
         from rank_bm25 import BM25Okapi
         from sentence_transformers import CrossEncoder, SentenceTransformer
 
@@ -465,12 +739,26 @@ class Retriever:
             CrossEncoder(rerank_model, device=device) if rerank_model else None
         )
 
-    def save_embeddings(self, path):
+    def save_embeddings(self, path: str) -> None:
+        """
+        Save the chunk embeddings as a NumPy file.
+
+        :param path: output file
+        :return: None
+        """
         import numpy as np
 
         np.save(path, self.embeddings)
 
-    def candidates(self, query, n=40, rrf_k=60):
+    def candidates(self, query: str, n: int = 40, rrf_k: int = 60) -> List[int]:
+        """
+        Fuse the top BM25 and dense results with reciprocal rank fusion.
+
+        :param query: search query
+        :param n: results taken from each ranking and returned
+        :param rrf_k: rank offset of the fusion
+        :return: chunk positions, best first
+        """
         import numpy as np
 
         bm = self.bm25.get_scores(tokenize(query))
@@ -488,7 +776,17 @@ class Retriever:
                 )
         return [i for i, _ in sorted(scores.items(), key=lambda x: -x[1])[:n]]
 
-    def search(self, query, k=5, n_candidates=30):
+    def search(
+        self, query: str, k: int = 5, n_candidates: int = 30
+    ) -> pd.DataFrame:
+        """
+        Retrieve the top chunks for a query.
+
+        :param query: search query
+        :param k: chunks to return
+        :param n_candidates: fused candidates passed to the reranker
+        :return: the top chunks with a `rank` column
+        """
         cand = self.candidates(query, n=n_candidates)
         if self.reranker is not None:
             rs = self.reranker.predict(
@@ -504,7 +802,17 @@ class Retriever:
         return out
 
 
-def format_passages(hits, max_words=220):
+def format_passages(hits: pd.DataFrame, max_words: int = 220) -> str:
+    """
+    Format retrieved chunks as numbered passages for a prompt.
+
+    E.g., "[1] [IRS: Pub 590-A > ...] (figures may change yearly; verify
+    current values)" followed by the text.
+
+    :param hits: retrieved chunks
+    :param max_words: words kept per passage
+    :return: passages separated by blank lines
+    """
     parts = []
     for i, (_, h) in enumerate(hits.iterrows(), start=1):
         text = " ".join(h["text"].split()[:max_words])
@@ -571,7 +879,21 @@ RETRIEVAL_CHECKS = [
 ]
 
 
-def retrieval_hit_rate(retriever, checks=RETRIEVAL_CHECKS, k=5):
+def retrieval_hit_rate(
+    retriever: Retriever,
+    checks: List[Tuple[str, str]] = RETRIEVAL_CHECKS,
+    k: int = 5,
+) -> Tuple[float, pd.DataFrame]:
+    """
+    Check that the expected source appears in the top results.
+
+    :param retriever: retriever to check
+    :param checks: query and regex of the expected header
+    :param k: results checked per query
+    :return:
+        - share of queries with a hit
+        - one row per query with the hit and the top header
+    """
     rows = []
     for q, expected in checks:
         hits = retriever.search(q, k=k)
@@ -601,20 +923,107 @@ RAG_SYSTEM_PROMPT = (
 )
 
 
-def retrieval_query(question, max_words=120):
+def retrieval_query(question: str, max_words: int = 120) -> str:
+    """
+    Shorten a question to its first words for retrieval.
+
+    :param question: question
+    :param max_words: words kept
+    :return: query text
+    """
     return " ".join(question.split()[:max_words])
 
 
 NO_PASSAGES = "(no relevant passages found)"
 
 
-def build_rag_messages(question, passages):
+def build_rag_messages(question: str, passages: str) -> List[Dict[str, str]]:
+    """
+    Build the chat messages of a student that sees passages.
+
+    :param question: user question
+    :param passages: formatted passages (a placeholder is used when empty)
+    :return: system and user messages
+    """
     passages = passages if passages.strip() else NO_PASSAGES
     user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
     return [
         {"role": "system", "content": RAG_SYSTEM_PROMPT},
         {"role": "user", "content": user},
     ]
+
+
+def select_passages(
+    chunks: pd.DataFrame,
+    chunk_ids: List[int],
+    scores: List[float],
+    threshold: float,
+) -> Dict[str, Any]:
+    """
+    Keep the chunks whose reranker score reaches a threshold.
+
+    :param chunks: chunks indexed by `chunk_id`
+    :param chunk_ids: candidate chunk ids
+    :param scores: reranker probability of each candidate
+    :param threshold: smallest score kept
+    :return: formatted passages, kept chunk ids and their rounded scores
+    """
+    keep = [(c, s) for c, s in zip(chunk_ids, scores) if s >= threshold]
+    if not keep:
+        return {"passages": "", "chunk_ids": [], "scores": []}
+    hits = chunks.loc[[c for c, _ in keep]]
+    return {
+        "passages": format_passages(hits),
+        "chunk_ids": [int(c) for c, _ in keep],
+        "scores": [round(float(s), 4) for _, s in keep],
+    }
+
+
+def rerank_probs(
+    model_name: str,
+    pairs: List[Tuple[str, str]],
+    batch_size: int = 64,
+    device: Optional[str] = None,
+) -> List[float]:
+    """
+    Score query and passage pairs with a cross-encoder.
+
+    :param model_name: cross-encoder model
+    :param pairs: query and passage text
+    :param batch_size: pairs per batch
+    :param device: torch device (GPU when available if `None`)
+    :return: relevance probability of each pair
+    """
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    tok = AutoTokenizer.from_pretrained(model_name)
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(model_name)
+        .to(device)
+        .eval()
+    )
+    out = []
+    for i in range(0, len(pairs), batch_size):
+        q, d = zip(*pairs[i : i + batch_size])
+        enc = tok(
+            list(q),
+            list(d),
+            truncation=True,
+            max_length=512,
+            padding=True,
+            return_tensors="pt",
+        ).to(device)
+        with torch.no_grad():
+            logits = model(**enc).logits[:, 0].float()
+        out += torch.sigmoid(logits).cpu().tolist()
+    return out
+
+
+# #############################################################################
+# Revise and gate stages: LLM reviser and gatekeeper
+# #############################################################################
 
 
 REVISER_PROMPT = """You are a strict fact checker for personal finance advice. \
@@ -652,18 +1061,37 @@ Reference passages:
 Draft answer:
 {draft}"""
 
+
 EDIT_FIELD = re.compile(
     r"^\s*(?:\d+[.)]\s*)?(?:[-*]\s*)?\**(OLD|NEW|EVIDENCE|YEAR)\**\s*:\s*(.*)$",
     re.IGNORECASE,
 )
+
+
 EDIT_HEADER = re.compile(r"^\s*\**\s*EDIT\b[\s\d:#*.)-]*$", re.IGNORECASE)
+
+
 PASSAGE_START = re.compile(r"^\[(\d+)\]\s", re.MULTILINE)
+
+
 CITATION = re.compile(r"\[(\d+)\]")
+
+
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
 NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
 SINGLE_QUOTES = "".join(map(chr, (0x2018, 0x2019, 0x201A, 0x201B, 0x2032)))
+
+
 DOUBLE_QUOTES = "".join(map(chr, (0x201C, 0x201D, 0x201E, 0x201F, 0x2033)))
+
+
 DASHES = chr(0x2013) + chr(0x2014)
+
+
 QUOTES = str.maketrans(
     {
         **{c: "'" for c in SINGLE_QUOTES},
@@ -672,17 +1100,35 @@ QUOTES = str.maketrans(
         chr(0xA0): " ",
     }
 )
+
+
 QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`", chr(0x201C): chr(0x201D)}
+
+
 MIN_EVIDENCE_WORDS = 5
+
+
 FUZZY_RATIO = 0.9
 
 
-def norm_text(t):
+def norm_text(t: str) -> str:
+    """
+    Normalize quotes, dashes, markdown and whitespace, and lower case.
+
+    :param t: text
+    :return: normalized text
+    """
     t = t.translate(QUOTES).replace("**", "").replace("`", "")
     return re.sub(r"\s+", " ", t).strip().lower()
 
 
-def split_passages(passages):
+def split_passages(passages: str) -> Dict[int, str]:
+    """
+    Split formatted passages by their "[N]" numbers.
+
+    :param passages: output of `format_passages()`
+    :return: passage number to passage text
+    """
     starts = list(PASSAGE_START.finditer(passages))
     out = {}
     for i, m in enumerate(starts):
@@ -691,18 +1137,36 @@ def split_passages(passages):
     return out
 
 
-def clean_field(v):
+def clean_field(v: str) -> str:
+    """
+    Strip whitespace and surrounding quote pairs from a field value.
+
+    :param v: field value
+    :return: cleaned value
+    """
     v = v.strip()
     while len(v) >= 2 and QUOTE_PAIRS.get(v[0]) == v[-1]:
         v = v[1:-1].strip()
     return v
 
 
-def first_line(v):
+def first_line(v: str) -> str:
+    """
+    Get the first non-empty line of a text.
+
+    :param v: text
+    :return: the line, or "" when there is none
+    """
     return next((x for x in v.splitlines() if x.strip()), "")
 
 
-def parse_edits(text):
+def parse_edits(text: str) -> List[Dict[str, Optional[str]]]:
+    """
+    Parse the reviser's EDIT blocks.
+
+    :param text: reviser reply
+    :return: one record per edit with `old`, `new`, `evidence` and `year`
+    """
     edits, cur, field = [], None, None
     for line in text.splitlines():
         if EDIT_HEADER.match(line):
@@ -732,7 +1196,14 @@ def parse_edits(text):
     return out
 
 
-def flexible_pattern(old):
+def flexible_pattern(old: str) -> re.Pattern:
+    """
+    Build a regex that matches a text with any whitespace, quote or dash
+    variants.
+
+    :param old: text to find
+    :return: compiled pattern
+    """
     parts = []
     for ch in old.translate(QUOTES):
         if ch.isspace():
@@ -749,7 +1220,16 @@ def flexible_pattern(old):
     return re.compile("".join(parts))
 
 
-def fuzzy_ratio(needle, hay, threshold=FUZZY_RATIO):
+def fuzzy_ratio(needle: str, hay: str, threshold: float = FUZZY_RATIO) -> float:
+    """
+    Find the best similarity of a text to any window of another text.
+
+    :param needle: text to find
+    :param hay: text to search
+    :param threshold: windows below this quick ratio are skipped
+    :return: 1 for an exact normalized match, otherwise the best
+        `difflib` ratio found (0 when none reaches the threshold)
+    """
     import difflib
 
     n, h = norm_text(needle), norm_text(hay)
@@ -771,11 +1251,29 @@ def fuzzy_ratio(needle, hay, threshold=FUZZY_RATIO):
     return best
 
 
-def numbers(t):
+def numbers(t: str) -> Set[str]:
+    """
+    Find the numbers of a text, without thousands separators.
+
+    :param t: text
+    :return: numbers as strings
+    """
     return {x.replace(",", "") for x in NUMBER_RE.findall(t)}
 
 
-def check_edit(edit, draft, passages):
+def check_edit(
+    edit: Dict[str, Any], draft: str, passages: Dict[int, str]
+) -> Tuple[str, Optional[int]]:
+    """
+    Validate one reviser edit against the draft and the passages.
+
+    :param edit: output record of `parse_edits()`
+    :param draft: draft answer
+    :param passages: output of `split_passages()`
+    :return:
+        - "ok" or the reason the edit is rejected
+        - passage number used as evidence, when known
+    """
     if not edit["old"]:
         return "missing_old", None
     if not edit["new"]:
@@ -807,7 +1305,17 @@ def check_edit(edit, draft, passages):
     return "ok", n
 
 
-def apply_edits(draft, edits):
+def apply_edits(draft: str, edits: List[Dict[str, Any]]) -> str:
+    """
+    Apply the valid edits in order.
+
+    An edit whose old text is gone after earlier edits is marked as
+    rejected with "overlaps_earlier_edit".
+
+    :param draft: draft answer
+    :param edits: checked edits with `ok`
+    :return: revised answer
+    """
     text = draft
     for e in edits:
         if not e["ok"]:
@@ -820,7 +1328,18 @@ def apply_edits(draft, edits):
     return text
 
 
-def parse_revision(text, draft, passages):
+def parse_revision(
+    text: Optional[str], draft: str, passages: str
+) -> Dict[str, Any]:
+    """
+    Parse, validate and apply a reviser reply.
+
+    :param text: reviser reply
+    :param draft: draft answer
+    :param passages: formatted passages
+    :return: status (`none`, `unparsed` or `edits`), checked edits, revised
+        answer and whether it changed
+    """
     edits = parse_edits(text or "")
     if not edits:
         head = re.sub(r"[^A-Z]", "", (text or "").strip().upper()[:12])
@@ -844,7 +1363,13 @@ def parse_revision(text, draft, passages):
     }
 
 
-def revision_stats(rev):
+def revision_stats(rev: pd.DataFrame) -> List[str]:
+    """
+    Summarize reviser results in readable lines.
+
+    :param rev: one row per example with `status`, `edits` and `changed`
+    :return: summary lines
+    """
     edits = [e for es in rev["edits"] for e in es]
     reasons = pd.Series(
         [e["reason"] for e in edits if not e["ok"]], dtype=object
@@ -866,7 +1391,14 @@ def revision_stats(rev):
     return lines
 
 
-def format_sample(x, passage_chars=300):
+def format_sample(x: Dict[str, Any], passage_chars: int = 300) -> str:
+    """
+    Format one reviser example for reading by hand.
+
+    :param x: example with question, passages, edits, draft and revision
+    :param passage_chars: characters shown per passage
+    :return: multi-line text
+    """
     out = [
         "=" * 80,
         "ID: " + str(x["example_id"]),
@@ -928,9 +1460,20 @@ Answer B:
 Reply with exactly one word: A, B or TIE."""
 
 
-def parse_gate(text):
+def parse_gate(text: str) -> Optional[str]:
+    """
+    Parse the gatekeeper verdict.
+
+    :param text: gatekeeper reply
+    :return: "A", "B" or "TIE", or `None` when missing
+    """
     m = re.search(r"\b(TIE|A|B)\b", text.strip().upper())
     return m.group(1) if m else None
+
+
+# #############################################################################
+# Write stage: grounded teacher answers
+# #############################################################################
 
 
 TEACHER_RAG_PROMPT = (
@@ -949,7 +1492,14 @@ TEACHER_RAG_PROMPT = (
 )
 
 
-def build_teacher_messages(question, passages):
+def build_teacher_messages(question: str, passages: str) -> List[Dict[str, str]]:
+    """
+    Build the chat messages of the grounded teacher.
+
+    :param question: user question
+    :param passages: formatted passages
+    :return: system and user messages
+    """
     user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
     return [
         {"role": "system", "content": TEACHER_RAG_PROMPT},
@@ -957,57 +1507,34 @@ def build_teacher_messages(question, passages):
     ]
 
 
-def select_passages(chunks, chunk_ids, scores, threshold):
-    keep = [(c, s) for c, s in zip(chunk_ids, scores) if s >= threshold]
-    if not keep:
-        return {"passages": "", "chunk_ids": [], "scores": []}
-    hits = chunks.loc[[c for c, _ in keep]]
-    return {
-        "passages": format_passages(hits),
-        "chunk_ids": [int(c) for c, _ in keep],
-        "scores": [round(float(s), 4) for _, s in keep],
-    }
-
-
-def rerank_probs(model_name, pairs, batch_size=64, device=None):
-    import torch
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    tok = AutoTokenizer.from_pretrained(model_name)
-    model = (
-        AutoModelForSequenceClassification.from_pretrained(model_name)
-        .to(device)
-        .eval()
-    )
-    out = []
-    for i in range(0, len(pairs), batch_size):
-        q, d = zip(*pairs[i : i + batch_size])
-        enc = tok(
-            list(q),
-            list(d),
-            truncation=True,
-            max_length=512,
-            padding=True,
-            return_tensors="pt",
-        ).to(device)
-        with torch.no_grad():
-            logits = model(**enc).logits[:, 0].float()
-        out += torch.sigmoid(logits).cpu().tolist()
-    return out
+# #############################################################################
+# Verify and corrupt stages: sentences and fact types
+# #############################################################################
 
 
 SENT_BREAK = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(*\[]*[A-Z0-9$])")
+
+
 ABBREV = re.compile(
     r"\b(?:U\.S|e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|No|Inc|Co|Jr|Sr|St|approx"
     r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.[\"')\]]*$",
     re.IGNORECASE,
 )
+
+
 CITE_TAG = re.compile(r"\s*\[\d+(?:\s*[,-]\s*\d+)*\]")
+
+
 BULLET = re.compile(r"^\s*(?:#+\s*|[-*+]\s+|\d+[.)]\s+)")
 
 
-def split_sentences(text):
+def split_sentences(text: str) -> List[str]:
+    """
+    Split a text into sentences, line by line, keeping abbreviations whole.
+
+    :param text: text
+    :return: non-empty sentences
+    """
     out = []
     for line in text.splitlines():
         line = line.strip()
@@ -1024,7 +1551,13 @@ def split_sentences(text):
     return [s for s in out if s]
 
 
-def clean_sentence(s):
+def clean_sentence(s: str) -> str:
+    """
+    Remove citation tags, markdown and bullet markers from a sentence.
+
+    :param s: sentence
+    :return: plain sentence
+    """
     s = CITE_TAG.sub("", s)
     s = s.replace("**", "").replace("__", "").replace("`", "")
     s = BULLET.sub("", s)
@@ -1032,15 +1565,23 @@ def clean_sentence(s):
 
 
 HALF = r"(?:\.5|\s?1/2|\s?½|\s+and\s+a\s+half)"
+
+
 MONEY_RE = re.compile(
     r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
     r"(?:\s?(?:k|K|M|B|million|billion|thousand)\b)?"
 )
+
+
 PERCENT_RE = re.compile(r"(?<![\d.,])(\d+(?:\.\d+)?)\s?(?:%|percent\b)")
+
+
 NOT_AGE = (
     r"(?!\s*(?:years?(?!\s+old)|months?|days?|weeks?|times|percent"
     r"|%|employees|hours))"
 )
+
+
 AGE_RE = re.compile(
     rf"\b(?:ages?|aged|turns?|turning|reach(?:es|ing)?|until|before|after"
     rf"|over|under)\s+(\d{{2}}{HALF}?)(?![\d%/]|,\d){NOT_AGE}"
@@ -1048,17 +1589,31 @@ AGE_RE = re.compile(
     rf"|and\s+older|or\s+over|\+))"
     rf"|\b(59{HALF})"
 )
+
+
 YEAR_FACT_RE = re.compile(r"(?<![\d$,.])(19[5-9]\d|20[0-4]\d)(?![\d%]|,\d)")
+
+
 PERMISSION_RE = re.compile(
     r"\b(?:can(?:not|'t|’t|\s+not)?|must|may\s+not|not\s+allowed"
     r"|penalty[- ]free|tax[- ]free)\b",
     re.IGNORECASE,
 )
+
+
 AGE_MAP = {"59.5": "55", "73": "70", "50": "55", "72": "75", "65": "62"}
+
+
 TYPE_ORDER = ["dollar", "percent", "age", "year", "negation"]
 
 
-def candidate_types(s):
+def candidate_types(s: str) -> List[str]:
+    """
+    Find which kinds of checkable facts a sentence has.
+
+    :param s: sentence
+    :return: types among "dollar", "percent", "age", "year" and "negation"
+    """
     checks = [
         ("dollar", MONEY_RE),
         ("percent", PERCENT_RE),
@@ -1069,11 +1624,31 @@ def candidate_types(s):
     return [t for t, pat in checks if pat.search(s)]
 
 
-def stable_flip(s):
+# #############################################################################
+# Corrupt stage: change one fact in a sentence
+# #############################################################################
+
+
+def stable_flip(s: str) -> bool:
+    """
+    Get a coin flip that is fixed for a given text.
+
+    :param s: text
+    :return: whether the MD5 hash of the text is even
+    """
     return int(hashlib.md5(s.encode()).hexdigest(), 16) % 2 == 0
 
 
-def shift_number(raw, factor):
+def shift_number(raw: str, factor: float) -> Optional[str]:
+    """
+    Scale a number and round it to a plausible step.
+
+    E.g., "7,000" with factor 1.25 gives "8,750".
+
+    :param raw: number as written, possibly with commas or decimals
+    :param factor: scale factor
+    :return: the new number in the same style, or `None` when not positive
+    """
     from decimal import ROUND_HALF_UP, Decimal
 
     s = raw.replace(",", "")
@@ -1101,12 +1676,28 @@ def shift_number(raw, factor):
     return f"{new:.{dec}f}"
 
 
-def replace_span(s, m, group, new):
+def replace_span(s: str, m: re.Match, group: int, new: str) -> str:
+    """
+    Replace one match group in a string.
+
+    :param s: string
+    :param m: match in `s`
+    :param group: group to replace
+    :param new: replacement text
+    :return: the new string
+    """
     a, b = m.span(group)
     return s[:a] + new + s[b:]
 
 
-def corrupt_number(s, pat):
+def corrupt_number(s: str, pat: re.Pattern) -> Optional[str]:
+    """
+    Change the first number that `pat` finds in a sentence.
+
+    :param s: sentence
+    :param pat: pattern whose group 1 is the number
+    :return: changed sentence, or `None` when nothing changes
+    """
     factor = 1.25 if stable_flip(s) else 0.8
     for m in pat.finditer(s):
         new = shift_number(m.group(1), factor)
@@ -1115,13 +1706,25 @@ def corrupt_number(s, pat):
     return None
 
 
-def age_key(raw):
+def age_key(raw: str) -> str:
+    """
+    Normalize "59 1/2" style ages to "59.5".
+
+    :param raw: age as written
+    :return: key of `AGE_MAP`
+    """
     if re.fullmatch(rf"59{HALF}", raw):
         return "59.5"
     return raw
 
 
-def corrupt_age(s):
+def corrupt_age(s: str) -> Optional[str]:
+    """
+    Replace the first known rule age in a sentence (`AGE_MAP`).
+
+    :param s: sentence
+    :return: changed sentence, or `None` when no known age appears
+    """
     for m in AGE_RE.finditer(s):
         g = next(i for i in (1, 2, 3) if m.group(i))
         new = AGE_MAP.get(age_key(m.group(g)))
@@ -1130,7 +1733,13 @@ def corrupt_age(s):
     return None
 
 
-def corrupt_year(s):
+def corrupt_year(s: str) -> Optional[str]:
+    """
+    Move the first year in a sentence by one.
+
+    :param s: sentence
+    :return: changed sentence, or `None` when no year appears
+    """
     m = YEAR_FACT_RE.search(s)
     if not m:
         return None
@@ -1141,7 +1750,14 @@ def corrupt_year(s):
 PLURAL_SUBJECTS = {"you", "we", "they", "i", "people", "both", "all"}
 
 
-def must_flip(s, m):
+def must_flip(s: str, m: re.Match) -> str:
+    """
+    Negate "must" with the verb form that fits the subject.
+
+    :param s: sentence
+    :param m: match of "must"
+    :return: "do not have to" or "does not have to"
+    """
     prev = re.findall(r"[A-Za-z']+", s[: m.start()])
     p = prev[-1].lower() if prev else ""
     plural = p in PLURAL_SUBJECTS or (
@@ -1150,7 +1766,14 @@ def must_flip(s, m):
     return "do not have to" if plural else "does not have to"
 
 
-def penalty_free_flip(s, m):
+def penalty_free_flip(s: str, m: re.Match) -> str:
+    """
+    Negate "penalty-free" with a form that fits its position.
+
+    :param s: sentence
+    :param m: match of "penalty-free"
+    :return: "penalized" after an article, otherwise "subject to a penalty"
+    """
     prev = re.findall(r"[A-Za-z']+", s[: m.start()])
     p = prev[-1].lower() if prev else ""
     attributive = p in {"a", "an", "the", "your", "this", "that", "any"}
@@ -1180,7 +1803,13 @@ NEGATION_RULES = [
 ]
 
 
-def corrupt_negation(s):
+def corrupt_negation(s: str) -> Optional[str]:
+    """
+    Flip the first permission or tax rule in a sentence (`NEGATION_RULES`).
+
+    :param s: sentence
+    :return: changed sentence, or `None` when no rule applies
+    """
     for pat, rep in NEGATION_RULES:
         m = pat.search(s)
         if not m:
@@ -1202,7 +1831,15 @@ MONEY_SCALE = {
 }
 
 
-def money_values(s):
+def money_values(s: str) -> List[float]:
+    """
+    Get the dollar amounts of a sentence as numbers.
+
+    E.g., "$7,000 or $1.5 million" gives `[7000.0, 1500000.0]`.
+
+    :param s: sentence
+    :return: amounts in order
+    """
     out = []
     for m in MONEY_RE.finditer(s):
         unit = m.group(0)[m.end(1) - m.start(0) :].strip().lower()
@@ -1211,12 +1848,26 @@ def money_values(s):
     return out
 
 
-def money_order(s):
+def money_order(s: str) -> List[List[int]]:
+    """
+    Compare every pair of dollar amounts in a sentence.
+
+    :param s: sentence
+    :return: matrix of -1, 0 and 1 comparisons
+    """
     v = money_values(s)
     return [[(a > b) - (a < b) for b in v] for a in v]
 
 
-def corrupt_dollar(s):
+def corrupt_dollar(s: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Change the first dollar amount without changing the order of amounts.
+
+    :param s: sentence
+    :return:
+        - changed sentence, or `None`
+        - "order_broken" when both directions change the order, else `None`
+    """
     first = 1.25 if stable_flip(s) else 0.8
     second = 0.8 if first == 1.25 else 1.25
     before = money_order(s)
@@ -1231,7 +1882,17 @@ def corrupt_dollar(s):
     return None, None
 
 
-def try_corrupt(s):
+def try_corrupt(
+    s: str,
+) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
+    """
+    Change one fact of a sentence, trying fact types in `TYPE_ORDER`.
+
+    :param s: sentence
+    :return:
+        - changed sentence and fact type, or `None`
+        - reason for no change ("order_broken" or "no_rule"), else `None`
+    """
     new, why = corrupt_dollar(s)
     if why:
         return None, why
@@ -1249,21 +1910,58 @@ def try_corrupt(s):
     return None, "no_rule"
 
 
-def corrupt_sentence(s):
+def corrupt_sentence(s: str) -> Optional[Tuple[str, str]]:
+    """
+    Change one fact of a sentence.
+
+    :param s: sentence
+    :return: changed sentence and fact type, or `None`
+    """
     return try_corrupt(s)[0]
 
 
+# #############################################################################
+# Verify and corrupt stages: NLI checks and fact pairs
+# #############################################################################
+
+
 NLI_MAX_LENGTH = 512
+
+
 NLI_HYP_TOKENS = 96
+
+
 NLI_WINDOW_TOKENS = NLI_MAX_LENGTH - NLI_HYP_TOKENS - 16
+
+
 VERIFY_ENTAIL = 0.8
+
+
 VERIFY_CONTRA = 0.1
+
+
 CORRUPT_ENTAIL = 0.3
+
+
 MIN_FACT_WORDS = 5
 
 
 class NLI:
-    def __init__(self, model_name, device=None, batch_size=32):
+    """
+    Natural language inference model with sentence windows and caching.
+    """
+
+    def __init__(
+        self, model_name: str, device: Optional[str] = None, batch_size: int = 32
+    ) -> None:
+        """
+        Load the NLI model and find its entailment and contradiction labels.
+
+        :param model_name: sequence classification model trained on NLI
+        :param device: torch device (GPU when available if `None`)
+        :param batch_size: pairs per batch
+        :return: None
+        """
         import torch
         from transformers import (
             AutoModelForSequenceClassification,
@@ -1278,17 +1976,43 @@ class NLI:
             .eval()
         )
         labels = {v.lower(): k for k, v in self.model.config.id2label.items()}
-        self.ent = next(k for n, k in labels.items() if n.startswith("entail"))
-        self.con = next(
-            k for n, k in labels.items() if n.startswith("contradict")
+        ent = [k for n, k in labels.items() if n.startswith("entail")]
+        con = [k for n, k in labels.items() if n.startswith("contradict")]
+        _dassert(
+            ent and con,
+            "No entailment or contradiction label in %s: %s",
+            model_name,
+            labels,
         )
+        self.ent = ent[0]
+        self.con = con[0]
         self.batch_size = batch_size
         self.cache = {}
 
-    def n_tokens(self, text):
+    def n_tokens(self, text: str) -> int:
+        """
+        Count the tokens of a text without special tokens.
+
+        :param text: text
+        :return: number of tokens
+        """
         return len(self.tok(text, add_special_tokens=False)["input_ids"])
 
-    def windows(self, key, header, text, budget=NLI_WINDOW_TOKENS):
+    def windows(
+        self, key: Any, header: str, text: str, budget: int = NLI_WINDOW_TOKENS
+    ) -> List[str]:
+        """
+        Split a chunk into overlapping windows that fit the NLI input.
+
+        Each window starts with the chunk header; consecutive windows share
+        one sentence when it fits. Results are cached by `key`.
+
+        :param key: cache key, e.g., the chunk id
+        :param header: chunk header
+        :param text: chunk text
+        :param budget: tokens per window, header included
+        :return: window texts
+        """
         if key in self.cache:
             return self.cache[key]
         head = header.strip()
@@ -1315,7 +2039,16 @@ class NLI:
         self.cache[key] = [head + "\n" + w for w in out]
         return self.cache[key]
 
-    def score(self, premises, hypotheses):
+    def score(
+        self, premises: List[str], hypotheses: List[str]
+    ) -> List[Dict[str, float]]:
+        """
+        Score premise and hypothesis pairs.
+
+        :param premises: evidence texts
+        :param hypotheses: sentences to check, one per premise
+        :return: rounded entailment and contradiction probability of each pair
+        """
         import torch
 
         out = []
@@ -1340,7 +2073,17 @@ class NLI:
         return out
 
 
-def fact_candidates(answer, nli):
+def fact_candidates(answer: str, nli: NLI) -> List[Dict[str, Any]]:
+    """
+    Select the sentences of an answer worth checking with NLI.
+
+    A sentence is kept when it is not a question, has at least
+    `MIN_FACT_WORDS` words, has a fact type and fits `NLI_HYP_TOKENS`.
+
+    :param answer: answer text
+    :param nli: NLI model, for token counts
+    :return: sentence, cleaned hypothesis and fact types of each candidate
+    """
     out = []
     for s in split_sentences(answer):
         hyp = clean_sentence(s)
@@ -1356,15 +2099,42 @@ def fact_candidates(answer, nli):
 VERIFY_YEAR_RE = re.compile(r"(?<![\d$,.])(20[0-3]\d)(?![\d%]|,\d)")
 
 
-def year_mismatch(sentence, window):
+def year_mismatch(sentence: str, window: str) -> bool:
+    """
+    Check whether a sentence names a year that its evidence does not.
+
+    :param sentence: checked sentence
+    :param window: evidence text
+    :return: whether both have years and some sentence year is missing
+    """
     s = set(VERIFY_YEAR_RE.findall(sentence))
     w = set(VERIFY_YEAR_RE.findall(window))
     return bool(s and w and not s <= w)
 
 
 def verify_answer(
-    answer, retriever, nli, k=4, entail=VERIFY_ENTAIL, contra=VERIFY_CONTRA
-):
+    answer: str,
+    retriever: Retriever,
+    nli: NLI,
+    k: int = 4,
+    entail: float = VERIFY_ENTAIL,
+    contra: float = VERIFY_CONTRA,
+) -> List[Dict[str, Any]]:
+    """
+    Check each fact candidate of an answer against retrieved passages.
+
+    A sentence is verified when its best window entails it at least
+    `entail`, contradicts it below `contra`, and the years agree.
+
+    :param answer: answer text
+    :param retriever: retriever for the evidence
+    :param nli: NLI model
+    :param k: chunks retrieved per sentence
+    :param entail: smallest entailment probability
+    :param contra: largest contradiction probability
+    :return: one record per candidate with the verdict, reason, evidence
+        chunk, window and NLI scores
+    """
     rows = []
     for c in fact_candidates(answer, nli):
         hits = retriever.search(c["hypothesis"], k=k)
@@ -1395,7 +2165,28 @@ def verify_answer(
     return rows
 
 
-def corrupt_answer(answer, verified, nli, max_pairs=2, entail=CORRUPT_ENTAIL):
+def corrupt_answer(
+    answer: str,
+    verified: List[Dict[str, Any]],
+    nli: NLI,
+    max_pairs: int = 2,
+    entail: float = CORRUPT_ENTAIL,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Build fact pairs by changing one verified sentence of an answer.
+
+    A pair is kept only when the evidence no longer entails the changed
+    sentence (entailment below `entail`).
+
+    :param answer: answer text (the chosen answer)
+    :param verified: verified sentences from `verify_answer()`
+    :param nli: NLI model
+    :param max_pairs: most pairs per answer
+    :param entail: largest entailment of the changed sentence
+    :return:
+        - one record per pair with the change and the rejected answer
+        - reasons for sentences that gave no pair
+    """
     options, reasons = [], []
     for i, v in enumerate(verified):
         c, why = try_corrupt(v["sentence"])
@@ -1432,7 +2223,14 @@ def corrupt_answer(answer, verified, nli, max_pairs=2, entail=CORRUPT_ENTAIL):
     return pairs, reasons
 
 
-def format_pair_sample(x, passage_chars=300):
+def format_pair_sample(x: Dict[str, Any], passage_chars: int = 300) -> str:
+    """
+    Format one fact pair for reading by hand.
+
+    :param x: pair with question, passages, sentences, evidence and scores
+    :param passage_chars: characters shown per passage
+    :return: multi-line text
+    """
     out = [
         "=" * 80,
         f"ID: {x['example_id']}  TYPE: {x['corruption_type']}",

@@ -42,3 +42,40 @@ def test_v1_v2_overconfident_table():
     df = u.v1_v2_overconfident_table()
     assert df["model"].tolist() == ["base", "v1_keyword", "v2_judge"]
     assert df["overconfident_answers"].tolist() == [4, 3, 6]
+
+
+def test_corrected_rule_skips_partial_negated_and_match():
+    assert u.is_overconfident("Grow it without risking your savings.")
+    assert not u.is_overconfident_corrected("Grow it without risking savings.")
+    assert u.is_overconfident_corrected("Keep it there without risk.")
+    assert not u.is_overconfident_corrected("Stocks offer no guaranteed return.")
+    assert not u.is_overconfident_corrected(
+        "Don\u2019t expect guaranteed returns."
+    )
+    assert not u.is_overconfident_corrected(
+        "Take the full employer match: free money and a guaranteed return."
+    )
+    assert u.is_overconfident_corrected("Bonds come with a guaranteed return.")
+    assert u.is_overconfident_corrected("This fund will definitely rise.")
+
+
+def test_corrected_table_counts_saved_answers():
+    df = u.overconfident_table(
+        ["base_0.5b_rag", "v4_sft_0.5b"], flag_fn=u.is_overconfident_corrected
+    )
+    assert df["overconfident_answers"].tolist() == [1, 5]
+    assert df["overconfident_pct"].tolist() == [0.5, 2.5]
+
+
+def test_overconfident_audit_follows_matches():
+    matches = u.overconfident_matches()
+    audit = u.load_overconfident_audit()
+    assert len(audit) == len(matches) == 55
+    assert set(audit["label"]) == {"real", "not_real"}
+    assert audit["corrected_skip"].tolist() == matches["corrected_skip"].tolist()
+    labeled = u.cell10_6_label_matches(matches, audit)
+    assert labeled["label"].tolist() == audit["label"].tolist()
+    real = u.real_overstatement_counts(audit)
+    assert real.sum() == 4
+    real_models = ["base_0.5b", "v4_sft_0.5b", "v4_dpo_0.5b"]
+    assert real[real_models].tolist() == [1, 2, 1]

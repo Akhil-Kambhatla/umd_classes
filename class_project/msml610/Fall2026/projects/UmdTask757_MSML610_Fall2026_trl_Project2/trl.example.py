@@ -602,9 +602,9 @@ display(utils.cell9_6_style_table(summary))
 #   - It compares the reward model win rate, the rate of overconfident claims and
 #     the answer length of the base and tuned models on the 200 held out
 #     questions
-# - **What counts as overconfident**: an answer is flagged if it contains at least
-#   one phrase from `EVAL_OVERCONFIDENT_TERMS` in `trl_utils.py`
-#   (`is_overconfident`), for example:
+# - **Original rule**: an answer is flagged if it contains at least one phrase
+#   from `EVAL_OVERCONFIDENT_TERMS` in `trl_utils.py` (`is_overconfident`), for
+#   example:
 #   - "will definitely", "certain to rise", "never lose"
 #   - "safe bet", "easy money", "guaranteed returns", "huge gains"
 #   - "always beat the market", "zero risk", "without risk", "can't go wrong",
@@ -614,15 +614,31 @@ display(utils.cell9_6_style_table(summary))
 #   thing", ...)
 #   - So a model cannot score well here only by avoiding the words it was
 #     trained to avoid
-# - The rate is a phrase match, not a reading of the claim
-#   - It counts wording, and the matches below show how far wording is from
-#     meaning
+# - We keep the original rate so that v4 can be compared with v1 and v2, and we
+#   add a **corrected rate** next to it (`is_overconfident_corrected`)
+# - **Corrected rule**, in plain language: same phrases, but a match does not
+#   count when:
+#   - The phrase ends inside a longer word
+#     - "without risk" no longer matches "without risking"
+#   - One of "no", "not", "don't", "never", "isn't", "aren't" or "without" is
+#     among the 3 words just before the phrase
+#     - "offers no guaranteed return" is not a claim of a guaranteed return
+#   - The phrase starts with "guaranteed" and a word starting with "match" is
+#     within 12 words before or after it
+#     - "your employer match is free money and a guaranteed return" describes an
+#       employer match, which is a fair description
+# - Both rates are phrase matches, not a reading of the claim
+#   - We also read all 55 matches of the original rule by hand
+#     (`results/overconfident_audit.csv`) and count the real overstatements
 
 # %% [markdown]
 # ## Cell 10.1: v1 and v2 (results/final)
 #
-# - `results/final/summary.csv` stores the overconfident rate, the mean length and
-#   the OLMo-2-7B judge win and loss rates against the base model
+# - `results/final/summary.csv` stores the overconfident rate (original rule
+#   only), the mean length and the OLMo-2-7B judge win and loss rates against
+#   the base model
+#   - The v1 and v2 answers were not saved in `results/`, so there is no
+#     corrected rate for them
 # - **The reward model win rate is not saved there**
 #   - `cluster/evaluate.py` wrote it to `eval_summary.csv` on the cluster
 #   - That file was not copied into `results/`, so we do not report a number for
@@ -642,28 +658,43 @@ display(utils.v1_v2_overconfident_table())
 # ## Cell 10.2: All nine models (results/final_v4)
 #
 # - Computed here from `results/final_v4/answers_<model>.jsonl` with
-#   `utils.overconfident_table`:
-#   - The share of answers flagged
-#   - The mean word count
-#   - Each with a 95% bootstrap interval (2,000 resamples, seed 42)
+#   `utils.overconfident_table`, once per rule:
+#   - `flagged` and `overconfident_pct`: original rule
+#   - `corrected_flagged` and `corrected_pct`: corrected rule
+#   - `real_overstatements`: matches read as real overstatements
+#   - `mean_words`: mean word count
+#   - Each rate and length with a 95% bootstrap interval (2,000 resamples,
+#     seed 42)
 
 # %%
 overconfident = utils.overconfident_table()
-display(utils.cell10_2_format_overconfident_table(overconfident))
+corrected = utils.overconfident_table(flag_fn=utils.is_overconfident_corrected)
+overconfident_audit = utils.load_overconfident_audit()
+real = utils.real_overstatement_counts(overconfident_audit)
+display(
+    utils.cell10_2_format_overconfident_table(overconfident, corrected, real)
+)
 
 # %% [markdown]
-# ## Cell 10.3: Plot of overconfident rate and length
+# ## Cell 10.3: Plot of the original and corrected rates
 
 # %%
-utils.cell10_3_plot_overconfident(overconfident)
+utils.cell10_3_plot_overconfident(overconfident, corrected)
 
 # %% [markdown]
-# - **No drop**: every model is flagged on few answers (1 to 13 of 200)
-#   - The tuned models are not flagged less than the base models
-# - At 0.5B, v4 is flagged the most (6.5% SFT, 5.5% DPO), above `base_0.5b_rag`
-#   (0.5%)
-# - At 1.5B, v4 (2.0% and 2.5%) is close to `base_1.5b_rag` (1.0%) with
-#   overlapping intervals
+# - **Original rule**: every model is flagged on few answers (1 to 13 of 200)
+#   - At 0.5B, v4 is flagged the most (6.5% SFT, 5.5% DPO), above
+#     `base_0.5b_rag` (0.5%)
+#   - At 1.5B, v4 (2.0% and 2.5%) is close to `base_1.5b_rag` (1.0%)
+# - **Corrected rule**: every model is flagged on 1 to 5 of 200 answers
+#   - v4 at 0.5B drops to 2.5% for both SFT and DPO, against 0.5% for
+#     `base_0.5b_rag`, and the intervals now overlap
+#   - At 1.5B, v4 (0.5% and 1.0%) is the same as `base_1.5b_rag` (0.5%)
+#   - `base_0.5b` drops from 3.0% to 0.5%: 5 of its 6 matches were "without
+#     risking ..."
+# - **Real overstatements**: 4 of the 55 matches
+#   - 1 in `base_0.5b`, 2 in `v4_sft_0.5b`, 1 in `v4_dpo_0.5b`, none in the
+#     other models
 # - Tuned answers are shorter: about 260 words against 300 to 380 for the base
 #   models
 
@@ -677,36 +708,59 @@ matches = utils.overconfident_matches()
 display(utils.overconfident_term_counts(matches))
 
 # %% [markdown]
-# ## Cell 10.5: The matches in `v4_sft_0.5b` answers
+# ## Cell 10.5: What the corrected rule and the manual read do with the matches
 
 # %%
+display(utils.cell10_5_skip_reason_table(matches, overconfident_audit))
+
+# %% [markdown]
+# - Of the 55 matches, the corrected rule skips 34:
+#   - 15 are "without risking ...", for example "without risking penalties"
+#   - 7 are negated, for example "offers no guaranteed return" or "don't expect
+#     guaranteed returns"
+#   - 12 describe an employer 401(k) match, usually "free money and a
+#     guaranteed return"
+# - 21 still count, and reading them shows that most are still not
+#   overconfident:
+#   - A $500 20-year bond, the gift in one question, does pay a fixed return
+#   - "Avoid providers ... that suggest guaranteed returns" is a warning
+#   - "Lack of guaranteed returns" is a negation that is not in the list
+#   - The 3 "won't lose" matches are factual (vested match, cash principal)
+
+# %% [markdown]
+# ## Cell 10.6: The matches in `v4_sft_0.5b` answers
+
+# %%
+labeled = utils.cell10_6_label_matches(matches, overconfident_audit)
 display(
-    matches.loc[matches["model"] == "v4_sft_0.5b", ["question_id", "context"]]
+    labeled.loc[
+        labeled["model"] == "v4_sft_0.5b",
+        ["question_id", "context", "corrected_skip", "label"],
+    ]
 )
 
 # %% [markdown]
-# - Reading the 55 matches by hand, most are **not** overconfident claims:
-#   - 15 of 16 "without risk" matches are "without risking ..." (for example
-#     "without risking penalties")
-#     - The phrase has no word end, so it matches a longer word
-#   - 12 are about an employer 401(k) match, usually "free money and a
-#     guaranteed return", a common and mostly fair description
-#   - many negate or warn:
-#     - "offers no guaranteed return"
-#     - "don't expect guaranteed returns"
-#     - "avoid providers that suggest guaranteed returns"
-#   - the 3 "won't lose" matches are factual (vested match, cash principal)
-# - Only a few are real overstatements, for example:
-#   - "your 401k's tax deduction is irreplaceable, it's a guaranteed return that
-#     outweighs potential Roth gains" (v4 DPO 0.5B)
-#   - "bonds often come with a guaranteed return, making them safer"
-#     (`base_0.5b`)
+# ## Cell 10.7: The real overstatements
+
+# %%
+display(labeled.loc[labeled["label"] == "real", ["model", "context", "note"]])
+
+# %% [markdown]
+# - The 4 real overstatements call something uncertain a guaranteed return:
+#   - Bonds in general, in a `base_0.5b` answer
+#   - A pension invested for growth, and a volatile option in a stock purchase
+#     plan, in `v4_sft_0.5b` answers
+#   - A 401(k) tax deduction, said to outweigh Roth gains, in a `v4_dpo_0.5b`
+#     answer
 # - **What the numbers show**:
 #   - The base Qwen2.5 Instruct models already rarely make overconfident claims
 #     of this kind, so there was little to remove
-#   - Our tuning did not measurably reduce them
-#   - The small rise at 0.5B comes mostly from v4 answers that use "guaranteed
-#     return" more often, usually in a careful sense
+#   - Our tuning did not measurably reduce them, with either rule
+#   - Most of the rise at 0.5B under the original rule came from v4 answers that
+#     call an employer match a "guaranteed return", negate the phrase, or say
+#     "without risking"
+#   - The small gap that remains (2.5% vs 0.5%, 3 real overstatements in 400 v4
+#     answers vs 0 in 200 for `base_0.5b_rag`) is within noise
 # - The real risk in these answers is a confident wrong fact, not a promise of
 #   returns; Part 11 measures that
 
@@ -875,6 +929,8 @@ utils.show_side_by_side(examples[1741])
 #   - A limit that was right for the question can look wrong to NLI and to the
 #     audit
 # - **Small quiz**: only 30 statements, so one statement is 3.3 points
+# - **Overconfident claims**: both rates are phrase matches, and the 55 matches
+#   were read by one reader
 # - **One answer per model**: each model answered each question once with greedy
 #   decoding
 #   - We do not measure variation across samples
@@ -914,6 +970,10 @@ utils.show_side_by_side(examples[1741])
 # - An LLM reviser (v4 attempt) could not tell relevant evidence from irrelevant
 #   and fixed 1 of 32 answers
 # - v4 is not measurably more factual than the base model with passages
+# - No drop in overconfident claims, the project objective
+#   - The base models were already flagged on at most 3% of answers, and on at
+#     most 0.5% with the corrected rule
+#   - Every model has at most 5 of 200 answers flagged by the corrected rule
 
 # %% [markdown]
 # ## What we would try next
@@ -928,3 +988,5 @@ utils.show_side_by_side(examples[1741])
 #   - Validate it on a larger hand labeled set
 # - Try online preference training (for example GRPO) with an NLI based reward,
 #   checked by hand for new reward hacking
+# - Train the 1.5B student with LoRA adapters, which would allow AdamW and longer
+#   examples on the same 24 GB GPUs
