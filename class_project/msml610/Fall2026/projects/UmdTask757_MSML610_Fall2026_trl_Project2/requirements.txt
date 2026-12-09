@@ -1,6 +1,7 @@
 accelerate==1.16.0
 beautifulsoup4
 datasets==5.2.0
+huggingface_hub
 ipykernel
 ipywidgets
 jupytext
@@ -8,6 +9,7 @@ matplotlib
 numpy
 pandas
 pyarrow
+pytest
 rank-bm25
 requests
 scikit-learn

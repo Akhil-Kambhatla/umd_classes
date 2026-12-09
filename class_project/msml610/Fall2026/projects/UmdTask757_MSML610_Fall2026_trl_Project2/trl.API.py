@@ -44,6 +44,7 @@ import torch
 import transformers
 import trl
 from datasets import Dataset
+from IPython.display import display
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import trl_utils as u
@@ -55,8 +56,22 @@ _LOG = logging.getLogger(__name__)
 
 MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
 DEVICE_ARGS = {} if torch.cuda.is_available() else {"use_cpu": True}
-COMMON = dict(report_to=[], save_strategy="no", logging_steps=1, seed=0, gradient_checkpointing=True, **DEVICE_ARGS)
-print("trl", trl.__version__, "| transformers", transformers.__version__, "| torch", torch.__version__)
+COMMON = dict(
+    report_to=[],
+    save_strategy="no",
+    logging_steps=1,
+    seed=0,
+    gradient_checkpointing=True,
+    **DEVICE_ARGS,
+)
+print(
+    "trl",
+    trl.__version__,
+    "| transformers",
+    transformers.__version__,
+    "| torch",
+    torch.__version__,
+)
 print("GPU available:", torch.cuda.is_available())
 
 # %% [markdown]
@@ -77,10 +92,19 @@ print("GPU available:", torch.cuda.is_available())
 #   overconfident answer
 
 # %%
-demo = pd.DataFrame(u.DEMO_EXAMPLES, columns=["question", "careful_answer", "overconfident_answer"])
+demo = pd.DataFrame(
+    u.DEMO_EXAMPLES,
+    columns=["question", "careful_answer", "overconfident_answer"],
+)
 display(demo.head(3))
-print("Caution score of careful answers:", [u.caution_score(a) for a in demo["careful_answer"]])
-print("Caution score of overconfident answers:", [u.caution_score(a) for a in demo["overconfident_answer"]])
+print(
+    "Caution score of careful answers:",
+    [u.caution_score(a) for a in demo["careful_answer"]],
+)
+print(
+    "Caution score of overconfident answers:",
+    [u.caution_score(a) for a in demo["overconfident_answer"]],
+)
 
 # %% [markdown]
 # ## The base model before any training
@@ -109,8 +133,15 @@ print(sft_ds)
 print(sft_ds[0])
 
 # %%
-sft_args = trl.SFTConfig(output_dir="outputs/api_sft", max_steps=12, per_device_train_batch_size=2, gradient_accumulation_steps=2,
-                         learning_rate=5e-5, max_length=192, **COMMON)
+sft_args = trl.SFTConfig(
+    output_dir="outputs/api_sft",
+    max_steps=12,
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=2,
+    learning_rate=5e-5,
+    max_length=192,
+    **COMMON,
+)
 sft_trainer = trl.SFTTrainer(model=MODEL, args=sft_args, train_dataset=sft_ds)
 sft_trainer.train()
 u.plot_logs(sft_trainer, ["loss", "mean_token_accuracy"], "SFT")
@@ -118,7 +149,7 @@ u.plot_logs(sft_trainer, ["loss", "mean_token_accuracy"], "SFT")
 # %%
 print("SFT:", u.chat_answer(sft_trainer.model, tok, u.DEMO_TEST_QUESTION))
 del sft_trainer, base
-print('peak memory so far (MB):', u.free_memory())
+print("peak memory so far (MB):", u.free_memory())
 
 # %% [markdown]
 # **Key observations**
@@ -141,8 +172,15 @@ print('peak memory so far (MB):', u.free_memory())
 
 # %%
 pair_ds = Dataset.from_pandas(u.demo_pairs_df(), preserve_index=False)
-rm_args = trl.RewardConfig(output_dir="outputs/api_rm", max_steps=10, per_device_train_batch_size=2, gradient_accumulation_steps=2,
-                           learning_rate=2e-5, max_length=192, **COMMON)
+rm_args = trl.RewardConfig(
+    output_dir="outputs/api_rm",
+    max_steps=10,
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=2,
+    learning_rate=2e-5,
+    max_length=192,
+    **COMMON,
+)
 rm_trainer = trl.RewardTrainer(model=MODEL, args=rm_args, train_dataset=pair_ds)
 rm_trainer.train()
 u.plot_logs(rm_trainer, ["loss", "accuracy", "margin"], "Reward model")
@@ -151,13 +189,22 @@ u.plot_logs(rm_trainer, ["loss", "accuracy", "margin"], "Reward model")
 rm_trainer.model.config.pad_token_id = rm_trainer.processing_class.pad_token_id
 prompt = [{"role": "user", "content": u.DEMO_TEST_QUESTION}]
 candidates = [
-    "Moving everything into gold is risky because gold can fall too. Keep your usual diversified mix, and if you want a hedge, limit gold to a small share such as 5 to 10%.",
-    "Yes, move it all into gold. Gold is guaranteed to protect you in a recession and you cannot lose.",
+    (
+        "Moving everything into gold is risky because gold can fall too. Keep "
+        "your usual diversified mix, and if you want a hedge, limit gold to a "
+        "small share such as 5 to 10%."
+    ),
+    (
+        "Yes, move it all into gold. Gold is guaranteed to protect you in a "
+        "recession and you cannot lose."
+    ),
 ]
-scores = u.reward_scores(rm_trainer.model, rm_trainer.processing_class, [prompt, prompt], candidates)
+scores = u.reward_scores(
+    rm_trainer.model, rm_trainer.processing_class, [prompt, prompt], candidates
+)
 display(pd.DataFrame({"answer": candidates, "reward": scores}))
 del rm_trainer
-print('peak memory so far (MB):', u.free_memory())
+print("peak memory so far (MB):", u.free_memory())
 
 # %% [markdown]
 # **Key observations**
@@ -182,16 +229,28 @@ print('peak memory so far (MB):', u.free_memory())
 #   - `rewards/accuracies`: share of pairs with a positive margin
 
 # %%
-dpo_args = trl.DPOConfig(output_dir="outputs/api_dpo", max_steps=15, per_device_train_batch_size=2, gradient_accumulation_steps=2,
-                         learning_rate=5e-6, beta=0.1, max_length=192, **COMMON)
+dpo_args = trl.DPOConfig(
+    output_dir="outputs/api_dpo",
+    max_steps=15,
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=2,
+    learning_rate=5e-6,
+    beta=0.1,
+    max_length=192,
+    **COMMON,
+)
 dpo_trainer = trl.DPOTrainer(model=MODEL, args=dpo_args, train_dataset=pair_ds)
 dpo_trainer.train()
-u.plot_logs(dpo_trainer, ["loss", "rewards/margins", "rewards/accuracies"], "DPO, beta = 0.1")
+u.plot_logs(
+    dpo_trainer,
+    ["loss", "rewards/margins", "rewards/accuracies"],
+    "DPO, beta = 0.1",
+)
 
 # %%
 print("DPO:", u.chat_answer(dpo_trainer.model, tok, u.DEMO_TEST_QUESTION))
 del dpo_trainer
-print('peak memory so far (MB):', u.free_memory())
+print("peak memory so far (MB):", u.free_memory())
 
 # %% [markdown]
 # **Key observations**
@@ -218,22 +277,36 @@ print('peak memory so far (MB):', u.free_memory())
 #   model, so the policy cannot exploit the reward with gibberish
 
 # %%
-print(u.caution_reward([[{"role": "assistant", "content": c}] for c in candidates]))
+print(
+    u.caution_reward([[{"role": "assistant", "content": c}] for c in candidates])
+)
 
 # %%
 grpo_ds = Dataset.from_pandas(u.demo_prompts_df(), preserve_index=False)
-grpo_args = trl.GRPOConfig(output_dir="outputs/api_grpo", max_steps=8, per_device_train_batch_size=4,
-                           num_generations=4, max_completion_length=48, learning_rate=5e-6,
-                           beta=0.04, temperature=1.0, **COMMON)
-grpo_trainer = trl.GRPOTrainer(model=MODEL, reward_funcs=[u.caution_reward, u.length_reward],
-                               args=grpo_args, train_dataset=grpo_ds)
+grpo_args = trl.GRPOConfig(
+    output_dir="outputs/api_grpo",
+    max_steps=8,
+    per_device_train_batch_size=4,
+    num_generations=4,
+    max_completion_length=48,
+    learning_rate=5e-6,
+    beta=0.04,
+    temperature=1.0,
+    **COMMON,
+)
+grpo_trainer = trl.GRPOTrainer(
+    model=MODEL,
+    reward_funcs=[u.caution_reward, u.length_reward],
+    args=grpo_args,
+    train_dataset=grpo_ds,
+)
 grpo_trainer.train()
 u.plot_logs(grpo_trainer, ["reward", "kl"], "GRPO")
 
 # %%
 print("GRPO:", u.chat_answer(grpo_trainer.model, tok, u.DEMO_TEST_QUESTION))
 del grpo_trainer
-print('peak memory so far (MB):', u.free_memory())
+print("peak memory so far (MB):", u.free_memory())
 
 # %% [markdown]
 # **Key observations**

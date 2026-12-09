@@ -51,8 +51,9 @@ import logging
 import warnings
 
 import pandas as pd
-import trl_utils as u
 from IPython.display import display
+
+import trl_utils as u
 
 warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO)

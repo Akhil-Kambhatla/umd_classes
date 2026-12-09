@@ -3,7 +3,7 @@ This directory contains a Docker-based development environment template with:
 
 - Utility scripts for Docker operations (build, run, clean, push)
 - Configuration files for Dockerfile and environment setup
-- Jupyter notebook templates for standardized project development
+- Project Jupyter notebooks (`trl.API.ipynb`, `trl.example.ipynb`)
 - Shell utilities and Python helpers for container-based workflows
 
 A guide to set up Docker-based projects using the template, customize it for
@@ -43,15 +43,16 @@ your needs, and maintain it over time.
   - Documentation file describing directory contents, files, and executable
     scripts
 
-- `template_utils.py`
-  - Python utility functions supporting tutorial notebooks with data processing
-    and modeling helpers
+- `trl_utils.py`
+  - Python utility functions used by the notebooks: data loading, TRL training
+    wrappers, tables and plots
 
-- `template.API.ipynb`
-  - Jupyter notebook template for API exploration and library usage examples
+- `trl.API.ipynb`
+  - Tutorial notebook for the TRL API (SFT, reward model, DPO and GRPO on a
+    small model, CPU)
 
-- `template.example.ipynb`
-  - Jupyter notebook template for project examples and demonstrations
+- `trl.example.ipynb`
+  - Project notebook that tells the v1 to v4 story from saved results
 
 - `utils.sh`
   - Bash utility library with reusable functions for Docker operations

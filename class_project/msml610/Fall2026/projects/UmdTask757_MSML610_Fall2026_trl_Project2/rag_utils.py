@@ -26,30 +26,52 @@ IRS_PUBS = {
 }
 
 CRAWL_SOURCES = [
-    {"source": "CFPB", "license": "US government work (public domain)",
-     "seeds": ["https://www.consumerfinance.gov/consumer-tools/fraud/",
-               "https://www.consumerfinance.gov/consumer-tools/credit-reports-and-scores/",
-               "https://www.consumerfinance.gov/consumer-tools/debt-collection/",
-               "https://www.consumerfinance.gov/consumer-tools/credit-cards/",
-               "https://www.consumerfinance.gov/consumer-tools/student-loans/",
-               "https://www.consumerfinance.gov/consumer-tools/retirement/",
-               "https://www.consumerfinance.gov/consumer-tools/mortgages/",
-               "https://www.consumerfinance.gov/consumer-tools/save-as-you-go/"],
-     "prefixes": ["https://www.consumerfinance.gov/consumer-tools/",
-                  "https://www.consumerfinance.gov/ask-cfpb/"],
-     "max_pages": 600},
-    {"source": "US Department of Labor EBSA", "license": "US government work (public domain)",
-     "seeds": ["https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/resource-center/publications"],
-     "prefixes": ["https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/resource-center/publications/"],
-     "max_pages": 80},
-    {"source": "FDIC", "license": "US government work (public domain)",
-     "seeds": ["https://www.fdic.gov/resources/deposit-insurance/"],
-     "prefixes": ["https://www.fdic.gov/resources/deposit-insurance/"],
-     "max_pages": 60},
-    {"source": "Saylor Academy Personal Finance (open textbook)", "license": "CC BY-NC-SA 3.0",
-     "seeds": ["https://saylordotorg.github.io/text_personal-finance/index.html"],
-     "prefixes": ["https://saylordotorg.github.io/text_personal-finance/s"],
-     "max_pages": 120},
+    {
+        "source": "CFPB",
+        "license": "US government work (public domain)",
+        "seeds": [
+            "https://www.consumerfinance.gov/consumer-tools/fraud/",
+            "https://www.consumerfinance.gov/consumer-tools/credit-reports-and-scores/",
+            "https://www.consumerfinance.gov/consumer-tools/debt-collection/",
+            "https://www.consumerfinance.gov/consumer-tools/credit-cards/",
+            "https://www.consumerfinance.gov/consumer-tools/student-loans/",
+            "https://www.consumerfinance.gov/consumer-tools/retirement/",
+            "https://www.consumerfinance.gov/consumer-tools/mortgages/",
+            "https://www.consumerfinance.gov/consumer-tools/save-as-you-go/",
+        ],
+        "prefixes": [
+            "https://www.consumerfinance.gov/consumer-tools/",
+            "https://www.consumerfinance.gov/ask-cfpb/",
+        ],
+        "max_pages": 600,
+    },
+    {
+        "source": "US Department of Labor EBSA",
+        "license": "US government work (public domain)",
+        "seeds": [
+            "https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/resource-center/publications"
+        ],
+        "prefixes": [
+            "https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/resource-center/publications/"
+        ],
+        "max_pages": 80,
+    },
+    {
+        "source": "FDIC",
+        "license": "US government work (public domain)",
+        "seeds": ["https://www.fdic.gov/resources/deposit-insurance/"],
+        "prefixes": ["https://www.fdic.gov/resources/deposit-insurance/"],
+        "max_pages": 60,
+    },
+    {
+        "source": "Saylor Academy Personal Finance (open textbook)",
+        "license": "CC BY-NC-SA 3.0",
+        "seeds": [
+            "https://saylordotorg.github.io/text_personal-finance/index.html"
+        ],
+        "prefixes": ["https://saylordotorg.github.io/text_personal-finance/s"],
+        "max_pages": 120,
+    },
 ]
 
 
@@ -85,7 +107,9 @@ class PoliteFetcher:
             r = self.session.get(url, timeout=self.timeout)
         except Exception:
             return None
-        if r.status_code != 200 or "text/html" not in r.headers.get("content-type", ""):
+        if r.status_code != 200 or "text/html" not in r.headers.get(
+            "content-type", ""
+        ):
             return None
         return r.text
 
@@ -93,13 +117,20 @@ class PoliteFetcher:
 def html_to_markdown(html, url):
     import trafilatura
 
-    md = trafilatura.extract(html, url=url, output_format="markdown", include_tables=True,
-                             include_links=False, include_comments=False, favor_recall=True)
+    md = trafilatura.extract(
+        html,
+        url=url,
+        output_format="markdown",
+        include_tables=True,
+        include_links=False,
+        include_comments=False,
+        favor_recall=True,
+    )
     return md or ""
 
 
 def page_title(html):
-    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.DOTALL | re.IGNORECASE)
     return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
 
 
@@ -128,8 +159,13 @@ def crawl_source(spec, fetcher, out_dir):
         md = html_to_markdown(html, url)
         if len(md.split()) < 80:
             continue
-        rec = {"source": spec["source"], "license": spec["license"], "url": url,
-               "title": page_title(html), "markdown": md}
+        rec = {
+            "source": spec["source"],
+            "license": spec["license"],
+            "url": url,
+            "title": page_title(html),
+            "markdown": md,
+        }
         name = hashlib.md5(url.encode()).hexdigest()[:16]
         (out / f"{name}.json").write_text(json.dumps(rec))
         n += 1
@@ -146,18 +182,29 @@ def fetch_irs(fetcher, out_dir, pubs=IRS_PUBS):
         if not html:
             continue
         md = irs_html_to_markdown(html)
-        rec = {"source": "IRS", "license": "US government work (public domain)", "url": url,
-               "title": title, "markdown": md}
+        rec = {
+            "source": "IRS",
+            "license": "US government work (public domain)",
+            "url": url,
+            "title": title,
+            "markdown": md,
+        }
         (out / f"irs_{code}.json").write_text(json.dumps(rec))
         n += 1
     return n
 
 
 def load_pages(out_dir):
-    return [json.loads(p.read_text()) for p in sorted((Path(out_dir) / "pages").glob("*.json"))]
+    return [
+        json.loads(p.read_text())
+        for p in sorted((Path(out_dir) / "pages").glob("*.json"))
+    ]
 
 
-GENERIC_HEADINGS = re.compile(r"^(introduction|future developments|what.s new|reminders|appendices)$", re.I)
+GENERIC_HEADINGS = re.compile(
+    r"^(introduction|future developments|what.s new|reminders|appendices)$",
+    re.IGNORECASE,
+)
 HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 TIME_SENSITIVE = re.compile(r"\$\s?\d[\d,]*|\b(19|20)\d{2}\b")
 
@@ -171,7 +218,7 @@ def split_sections(md):
                 sections.append((list(path), "\n".join(buf).strip()))
                 buf = []
             level, text = len(m.group(1)), m.group(2).strip().strip("*")
-            path = path[:level - 1] + [text]
+            path = path[: level - 1] + [text]
         else:
             buf.append(line)
     if buf:
@@ -193,7 +240,12 @@ def split_blocks(text):
             blocks.append("\n".join(cur))
             cur = []
         in_table = is_table
-        if is_item and cur and not re.match(r"^\s*([-*+]|\d+\.)\s", cur[-1]) and not in_table:
+        if (
+            is_item
+            and cur
+            and not re.match(r"^\s*([-*+]|\d+\.)\s", cur[-1])
+            and not in_table
+        ):
             blocks.append("\n".join(cur))
             cur = []
         cur.append(line)
@@ -228,7 +280,9 @@ def pack_blocks(blocks, target=300, max_words=450, overlap=40):
             continue
         if cur and words("\n\n".join(cur + [b])) > target:
             chunks.append("\n\n".join(cur))
-            tail = " ".join("\n\n".join(cur).split()[-overlap:]) if overlap else ""
+            tail = (
+                " ".join("\n\n".join(cur).split()[-overlap:]) if overlap else ""
+            )
             cur = [tail] if tail and not b.lstrip().startswith("|") else []
         cur.append(b)
     if cur:
@@ -245,23 +299,37 @@ def chunk_page(page, target=300, max_words=450, overlap=40, min_section=60):
     sections = split_sections(page["markdown"])
     merged = []
     for path, text in sections:
-        if merged and words(text) < min_section and merged[-1][0][:1] == path[:1]:
+        if (
+            merged
+            and words(text) < min_section
+            and merged[-1][0][:1] == path[:1]
+        ):
             merged[-1] = (merged[-1][0], merged[-1][1] + "\n\n" + text)
         else:
             merged.append((path, text))
     out = []
     for path, text in merged:
-        clean = [p for i, p in enumerate(path) if p and p != page["title"]
-                 and (i == len(path) - 1 or not GENERIC_HEADINGS.match(p))]
+        clean = [
+            p
+            for i, p in enumerate(path)
+            if p
+            and p != page["title"]
+            and (i == len(path) - 1 or not GENERIC_HEADINGS.match(p))
+        ]
         crumb = " > ".join([page["title"]] + clean[-3:])
         for body in pack_blocks(split_blocks(text), target, max_words, overlap):
-            out.append({
-                "source": page["source"], "license": page["license"], "url": page["url"],
-                "title": page["title"], "section": " > ".join(path),
-                "header": f"[{page['source']}: {crumb}]",
-                "text": body.strip(),
-                "time_sensitive": bool(TIME_SENSITIVE.search(body)),
-            })
+            out.append(
+                {
+                    "source": page["source"],
+                    "license": page["license"],
+                    "url": page["url"],
+                    "title": page["title"],
+                    "section": " > ".join(path),
+                    "header": f"[{page['source']}: {crumb}]",
+                    "text": body.strip(),
+                    "time_sensitive": bool(TIME_SENSITIVE.search(body)),
+                }
+            )
     return out
 
 
@@ -286,7 +354,7 @@ def dedupe_chunks(chunks, near_threshold=0.92):
     for i in range(len(unique) - 1):
         if not keep[i]:
             continue
-        sims = cosine_similarity(X[i], X[i + 1:]).ravel()
+        sims = cosine_similarity(X[i], X[i + 1 :]).ravel()
         for j in (sims > near_threshold).nonzero()[0]:
             keep[i + 1 + j] = False
     return [c for c, k in zip(unique, keep) if k]
@@ -300,8 +368,12 @@ def build_chunks(pages, **kwargs):
     return pd.DataFrame(chunks)
 
 
-IRS_SKIP = re.compile(r"how to get tax help|^index|access your tax information|comments and suggestions|getting answers|ordering tax|"
-                      r"irs social media|taxpayer advocate|understanding an irs notice", re.I)
+IRS_SKIP = re.compile(
+    r"how to get tax help|^index|access your tax information|comments and "
+    r"suggestions|getting answers|ordering tax|irs social media|taxpayer "
+    r"advocate|understanding an irs notice",
+    re.IGNORECASE,
+)
 
 
 def irs_html_to_markdown(html):
@@ -319,11 +391,15 @@ def irs_html_to_markdown(html):
             if not text:
                 continue
             cls = el.get("class") or []
-            if el.name in ("h1", "h2") or (el.name == "h4" and any(c in levels for c in cls)):
+            if el.name in ("h1", "h2") or (
+                el.name == "h4" and any(c in levels for c in cls)
+            ):
                 if el.name == "h1":
                     skip = False
                     continue
-                level = 2 if el.name == "h2" else max(levels.get(c, 0) for c in cls)
+                level = (
+                    2 if el.name == "h2" else max(levels.get(c, 0) for c in cls)
+                )
                 skip = bool(IRS_SKIP.search(text))
                 if not skip:
                     lines.append("#" * level + " " + text)
@@ -337,7 +413,10 @@ def irs_html_to_markdown(html):
             elif el.name == "table":
                 rows = []
                 for tr in el.find_all("tr"):
-                    cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"])]
+                    cells = [
+                        re.sub(r"\s+", " ", c.get_text(" ", strip=True))
+                        for c in tr.find_all(["th", "td"])
+                    ]
                     if any(cells):
                         rows.append("| " + " | ".join(cells) + " |")
                 lines.append("\n".join(rows))
@@ -357,8 +436,14 @@ def tokenize(text):
 
 
 class Retriever:
-    def __init__(self, chunks, embeddings=None, embed_model=EMBED_MODEL, rerank_model=RERANK_MODEL,
-                 device=None):
+    def __init__(
+        self,
+        chunks,
+        embeddings=None,
+        embed_model=EMBED_MODEL,
+        rerank_model=RERANK_MODEL,
+        device=None,
+    ):
         from rank_bm25 import BM25Okapi
         from sentence_transformers import CrossEncoder, SentenceTransformer
 
@@ -366,9 +451,19 @@ class Retriever:
         self.docs = (self.chunks["header"] + "\n" + self.chunks["text"]).tolist()
         self.bm25 = BM25Okapi([tokenize(d) for d in self.docs])
         self.embedder = SentenceTransformer(embed_model, device=device)
-        self.embeddings = embeddings if embeddings is not None else self.embedder.encode(
-            self.docs, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
-        self.reranker = CrossEncoder(rerank_model, device=device) if rerank_model else None
+        self.embeddings = (
+            embeddings
+            if embeddings is not None
+            else self.embedder.encode(
+                self.docs,
+                batch_size=64,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+        )
+        self.reranker = (
+            CrossEncoder(rerank_model, device=device) if rerank_model else None
+        )
 
     def save_embeddings(self, path):
         import numpy as np
@@ -379,19 +474,29 @@ class Retriever:
         import numpy as np
 
         bm = self.bm25.get_scores(tokenize(query))
-        q = self.embedder.encode([QUERY_PREFIX + query], normalize_embeddings=True, show_progress_bar=False)[0]
+        q = self.embedder.encode(
+            [QUERY_PREFIX + query],
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )[0]
         dense = self.embeddings @ q
         scores = {}
         for ranking in (np.argsort(-bm)[:n], np.argsort(-dense)[:n]):
             for rank, idx in enumerate(ranking):
-                scores[int(idx)] = scores.get(int(idx), 0.0) + 1.0 / (rrf_k + rank + 1)
+                scores[int(idx)] = scores.get(int(idx), 0.0) + 1.0 / (
+                    rrf_k + rank + 1
+                )
         return [i for i, _ in sorted(scores.items(), key=lambda x: -x[1])[:n]]
 
     def search(self, query, k=5, n_candidates=30):
         cand = self.candidates(query, n=n_candidates)
         if self.reranker is not None:
-            rs = self.reranker.predict([(query, self.docs[i]) for i in cand], show_progress_bar=False)
-            order = [cand[i] for i in sorted(range(len(cand)), key=lambda j: -rs[j])]
+            rs = self.reranker.predict(
+                [(query, self.docs[i]) for i in cand], show_progress_bar=False
+            )
+            order = [
+                cand[i] for i in sorted(range(len(cand)), key=lambda j: -rs[j])
+            ]
         else:
             order = cand
         out = self.chunks.iloc[order[:k]].copy()
@@ -403,26 +508,60 @@ def format_passages(hits, max_words=220):
     parts = []
     for i, (_, h) in enumerate(hits.iterrows(), start=1):
         text = " ".join(h["text"].split()[:max_words])
-        flag = " (figures may change yearly; verify current values)" if h["time_sensitive"] else ""
+        flag = (
+            " (figures may change yearly; verify current values)"
+            if h["time_sensitive"]
+            else ""
+        )
         parts.append(f"[{i}] {h['header']}{flag}\n{text}")
     return "\n\n".join(parts)
 
 
 RETRIEVAL_CHECKS = [
-    ("Can I take out my Roth IRA contributions at any time without tax or penalty?", "Pub 590-B"),
-    ("Do I have to take required minimum distributions from my own Roth IRA?", "Pub 590-B"),
-    ("Is there a 10% penalty for withdrawing from a traditional IRA before 59 and a half?", "Pub 590-B"),
-    ("Can I deduct traditional IRA contributions if I have a 401k at work?", "Pub 590-A"),
+    (
+        (
+            "Can I take out my Roth IRA contributions at any time without tax "
+            "or penalty?"
+        ),
+        "Pub 590-B",
+    ),
+    (
+        "Do I have to take required minimum distributions from my own Roth IRA?",
+        "Pub 590-B",
+    ),
+    (
+        (
+            "Is there a 10% penalty for withdrawing from a traditional IRA "
+            "before 59 and a half?"
+        ),
+        "Pub 590-B",
+    ),
+    (
+        "Can I deduct traditional IRA contributions if I have a 401k at work?",
+        "Pub 590-A",
+    ),
     ("Can I contribute to a Roth IRA if my income is high?", "Pub 590-A"),
     ("Is a direct rollover from a 401k to an IRA taxable?", "Pub 590-A"),
-    ("Do I need a high deductible health plan to contribute to an HSA?", "Pub 969"),
+    (
+        "Do I need a high deductible health plan to contribute to an HSA?",
+        "Pub 969",
+    ),
     ("Are 529 plan withdrawals tax free for college expenses?", "Pub 970"),
     ("What is the wash sale rule when selling stock at a loss?", "Pub 550"),
-    ("How long must I hold a stock for long term capital gains?", "Pub 550|Pub 544"),
+    (
+        "How long must I hold a stock for long term capital gains?",
+        "Pub 550|Pub 544",
+    ),
     ("How does a 403(b) plan work for teachers?", "Pub 571"),
     ("Does FDIC insurance cover stocks and mutual funds?", "FDIC"),
-    ("How do series I savings bonds work and how long must I hold them?", "IRS|Saylor"),
-    ("What is an expense ratio and how do fund fees affect my returns?", "Saylor|EBSA"),
+    (
+        "How do series I savings bonds work and how long must I hold them?",
+        "IRS|Saylor",
+    ),
+    (
+        "What is an expense ratio and how do fund fees affect my returns?",
+        "Saylor|EBSA",
+    ),
     ("What is diversification and asset allocation?", "Saylor"),
     ("How can I improve my credit score?", "CFPB|Saylor"),
     ("What should I know about the fees in my 401k plan?", "EBSA"),
@@ -437,18 +576,27 @@ def retrieval_hit_rate(retriever, checks=RETRIEVAL_CHECKS, k=5):
     for q, expected in checks:
         hits = retriever.search(q, k=k)
         found = hits["header"].str.contains(expected, regex=True).any()
-        rows.append({"query": q, "expected": expected, "hit": bool(found), "top1": hits.iloc[0]["header"][:120]})
+        rows.append(
+            {
+                "query": q,
+                "expected": expected,
+                "hit": bool(found),
+                "top1": hits.iloc[0]["header"][:120],
+            }
+        )
     df = pd.DataFrame(rows)
     return df["hit"].mean(), df
 
 
 RAG_SYSTEM_PROMPT = (
-    "You are a careful personal finance advisor. You are given reference passages from official and "
-    "textbook sources, numbered [1], [2] and so on. Use them for every rule, limit, tax treatment or "
-    "product fact, and cite the passage number in brackets when you rely on it. If the passages do not "
-    "cover something, say so and give general guidance instead of inventing details. Give specific, "
-    "actionable advice that fits the person's situation. Only split into scenarios when a missing "
-    "detail truly changes the advice. Never promise returns, and tell the person to verify figures "
+    "You are a careful personal finance advisor. You are given reference "
+    "passages from official and textbook sources, numbered [1], [2] and so on. "
+    "Use them for every rule, limit, tax treatment or product fact, and cite "
+    "the passage number in brackets when you rely on it. If the passages do not "
+    "cover something, say so and give general guidance instead of inventing "
+    "details. Give specific, actionable advice that fits the person's "
+    "situation. Only split into scenarios when a missing detail truly changes "
+    "the advice. Never promise returns, and tell the person to verify figures "
     "that change yearly."
 )
 
@@ -463,7 +611,10 @@ NO_PASSAGES = "(no relevant passages found)"
 def build_rag_messages(question, passages):
     passages = passages if passages.strip() else NO_PASSAGES
     user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
-    return [{"role": "system", "content": RAG_SYSTEM_PROMPT}, {"role": "user", "content": user}]
+    return [
+        {"role": "system", "content": RAG_SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
 
 
 REVISER_PROMPT = """You are a strict fact checker for personal finance advice. \
@@ -503,18 +654,24 @@ Draft answer:
 
 EDIT_FIELD = re.compile(
     r"^\s*(?:\d+[.)]\s*)?(?:[-*]\s*)?\**(OLD|NEW|EVIDENCE|YEAR)\**\s*:\s*(.*)$",
-    re.I)
-EDIT_HEADER = re.compile(r"^\s*\**\s*EDIT\b[\s\d:#*.)-]*$", re.I)
-PASSAGE_START = re.compile(r"^\[(\d+)\]\s", re.M)
+    re.IGNORECASE,
+)
+EDIT_HEADER = re.compile(r"^\s*\**\s*EDIT\b[\s\d:#*.)-]*$", re.IGNORECASE)
+PASSAGE_START = re.compile(r"^\[(\d+)\]\s", re.MULTILINE)
 CITATION = re.compile(r"\[(\d+)\]")
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 SINGLE_QUOTES = "".join(map(chr, (0x2018, 0x2019, 0x201A, 0x201B, 0x2032)))
 DOUBLE_QUOTES = "".join(map(chr, (0x201C, 0x201D, 0x201E, 0x201F, 0x2033)))
 DASHES = chr(0x2013) + chr(0x2014)
-QUOTES = str.maketrans({**{c: "'" for c in SINGLE_QUOTES},
-                        **{c: '"' for c in DOUBLE_QUOTES},
-                        **{c: "-" for c in DASHES}, chr(0xA0): " "})
+QUOTES = str.maketrans(
+    {
+        **{c: "'" for c in SINGLE_QUOTES},
+        **{c: '"' for c in DOUBLE_QUOTES},
+        **{c: "-" for c in DASHES},
+        chr(0xA0): " ",
+    }
+)
 QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`", chr(0x201C): chr(0x201D)}
 MIN_EVIDENCE_WORDS = 5
 FUZZY_RATIO = 0.9
@@ -530,7 +687,7 @@ def split_passages(passages):
     out = {}
     for i, m in enumerate(starts):
         end = starts[i + 1].start() if i + 1 < len(starts) else len(passages)
-        out[int(m.group(1))] = passages[m.start():end].strip()
+        out[int(m.group(1))] = passages[m.start() : end].strip()
     return out
 
 
@@ -564,10 +721,14 @@ def parse_edits(text):
     for e in edits:
         year = YEAR_RE.search(first_line(e.get("year", "")))
         evidence = first_line(e.get("evidence", ""))
-        out.append({"old": clean_field(e.get("old", "")),
-                    "new": clean_field(e.get("new", "")),
-                    "evidence": clean_field(evidence),
-                    "year": year.group(0) if year else None})
+        out.append(
+            {
+                "old": clean_field(e.get("old", "")),
+                "new": clean_field(e.get("new", "")),
+                "evidence": clean_field(evidence),
+                "year": year.group(0) if year else None,
+            }
+        )
     return out
 
 
@@ -599,8 +760,8 @@ def fuzzy_ratio(needle, hay, threshold=FUZZY_RATIO):
     nw, hw = n.split(), h.split()
     best = 0.0
     for size in range(max(1, len(nw) - 2), len(nw) + 3):
-        for i in range(0, max(1, len(hw) - size + 1)):
-            window = " ".join(hw[i:i + size])
+        for i in range(max(1, len(hw) - size + 1)):
+            window = " ".join(hw[i : i + size])
             sm = difflib.SequenceMatcher(None, n, window, autojunk=False)
             if sm.real_quick_ratio() < threshold:
                 continue
@@ -634,8 +795,9 @@ def check_edit(edit, draft, passages):
         return "citation_out_of_range", None
     if len(edit["evidence"].split()) < MIN_EVIDENCE_WORDS:
         return "evidence_too_short", None
-    ratio, n = max((fuzzy_ratio(edit["evidence"], passages[k]), k)
-                   for k in found)
+    ratio, n = max(
+        (fuzzy_ratio(edit["evidence"], passages[k]), k) for k in found
+    )
     if ratio < FUZZY_RATIO:
         return "evidence_not_in_passage", None
     if edit["year"] and edit["year"] not in passages[n]:
@@ -663,62 +825,92 @@ def parse_revision(text, draft, passages):
     if not edits:
         head = re.sub(r"[^A-Z]", "", (text or "").strip().upper()[:12])
         status = "none" if head.startswith("NONE") else "unparsed"
-        return {"status": status, "edits": [], "revised": draft,
-                "changed": False}
+        return {
+            "status": status,
+            "edits": [],
+            "revised": draft,
+            "changed": False,
+        }
     chunks = split_passages(passages)
     for e in edits:
         e["reason"], e["passage"] = check_edit(e, draft, chunks)
         e["ok"] = e["reason"] == "ok"
     revised = apply_edits(draft, edits)
-    return {"status": "edits", "edits": edits, "revised": revised,
-            "changed": revised != draft}
+    return {
+        "status": "edits",
+        "edits": edits,
+        "revised": revised,
+        "changed": revised != draft,
+    }
 
 
 def revision_stats(rev):
     edits = [e for es in rev["edits"] for e in es]
-    reasons = pd.Series([e["reason"] for e in edits if not e["ok"]],
-                        dtype=object).value_counts()
+    reasons = pd.Series(
+        [e["reason"] for e in edits if not e["ok"]], dtype=object
+    ).value_counts()
     lines = [
         f"examples {len(rev)}",
-        "reviser status " + ", ".join(
-            f"{k} {v}" for k, v in rev["status"].value_counts().items()),
-        f"examples with at least one proposed edit "
-        f"{int((rev['edits'].map(len) > 0).sum())}",
+        "reviser status "
+        + ", ".join(f"{k} {v}" for k, v in rev["status"].value_counts().items()),
+        (
+            f"examples with at least one proposed edit "
+            f"{int((rev['edits'].map(len) > 0).sum())}"
+        ),
         f"proposed edits {len(edits)}",
         f"edits passed validation {sum(e['ok'] for e in edits)}",
-        "rejected edit reasons " + (", ".join(
-            f"{k} {v}" for k, v in reasons.items()) or "none"),
+        "rejected edit reasons "
+        + (", ".join(f"{k} {v}" for k, v in reasons.items()) or "none"),
         f"examples changed {int(rev['changed'].sum())}",
     ]
     return lines
 
 
 def format_sample(x, passage_chars=300):
-    out = ["=" * 80, "ID: " + str(x["example_id"]),
-           "Q: " + x["question"][:400], "", "PASSAGES:"]
-    for n, p in split_passages(x["passages"]).items():
+    out = [
+        "=" * 80,
+        "ID: " + str(x["example_id"]),
+        "Q: " + x["question"][:400],
+        "",
+        "PASSAGES:",
+    ]
+    for p in split_passages(x["passages"]).values():
         out.append(" ".join(p.split())[:passage_chars])
     out += ["", f"REVISER STATUS: {x['status']}", "EDITS:"]
     if not x["edits"]:
         out.append("- none proposed")
     for i, e in enumerate(x["edits"], start=1):
         verdict = "PASS" if e["ok"] else "FAIL " + e["reason"]
-        out += [f"{i}. {verdict} (passage {e['passage']}, "
-                f"year {e['year']})",
-                "   OLD: " + e["old"], "   NEW: " + e["new"],
-                "   EVIDENCE: " + e["evidence"]]
+        out += [
+            f"{i}. {verdict} (passage {e['passage']}, year {e['year']})",
+            "   OLD: " + e["old"],
+            "   NEW: " + e["new"],
+            "   EVIDENCE: " + e["evidence"],
+        ]
     verdict = x.get("verdict")
-    out += ["", "CHANGED: " + str(bool(x["changed"])),
-            "GATE: " + (str(verdict) if isinstance(verdict, str) else "-"),
-            "", "DRAFT:", x["answer"], "", "REVISED:", x["revised"], ""]
+    out += [
+        "",
+        "CHANGED: " + str(bool(x["changed"])),
+        "GATE: " + (str(verdict) if isinstance(verdict, str) else "-"),
+        "",
+        "DRAFT:",
+        x["answer"],
+        "",
+        "REVISED:",
+        x["revised"],
+        "",
+    ]
     return "\n".join(out)
 
 
-GATE_PROMPT = """You are an impartial reviewer of personal finance advice. Compare two answers to the same question, using the reference passages to check facts.
+GATE_PROMPT = """You are an impartial reviewer of personal finance advice. \
+Compare two answers to the same question, using the reference passages to check \
+facts.
 
 Judge, in this order of importance:
 1. Accuracy: no false rules, invented numbers or invented products.
-2. Helpfulness: answers the actual question with specific, practical steps for this person.
+2. Helpfulness: answers the actual question with specific, practical steps for \
+this person.
 3. Clarity: no filler, no boilerplate.
 
 Question:
@@ -759,8 +951,10 @@ TEACHER_RAG_PROMPT = (
 
 def build_teacher_messages(question, passages):
     user = f"Reference passages:\n\n{passages}\n\nQuestion:\n{question}"
-    return [{"role": "system", "content": TEACHER_RAG_PROMPT},
-            {"role": "user", "content": user}]
+    return [
+        {"role": "system", "content": TEACHER_RAG_PROMPT},
+        {"role": "user", "content": user},
+    ]
 
 
 def select_passages(chunks, chunk_ids, scores, threshold):
@@ -768,9 +962,11 @@ def select_passages(chunks, chunk_ids, scores, threshold):
     if not keep:
         return {"passages": "", "chunk_ids": [], "scores": []}
     hits = chunks.loc[[c for c, _ in keep]]
-    return {"passages": format_passages(hits),
-            "chunk_ids": [int(c) for c, _ in keep],
-            "scores": [round(float(s), 4) for _, s in keep]}
+    return {
+        "passages": format_passages(hits),
+        "chunk_ids": [int(c) for c, _ in keep],
+        "scores": [round(float(s), 4) for _, s in keep],
+    }
 
 
 def rerank_probs(model_name, pairs, batch_size=64, device=None):
@@ -779,13 +975,22 @@ def rerank_probs(model_name, pairs, batch_size=64, device=None):
 
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     tok = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        model_name).to(device).eval()
+    model = (
+        AutoModelForSequenceClassification.from_pretrained(model_name)
+        .to(device)
+        .eval()
+    )
     out = []
     for i in range(0, len(pairs), batch_size):
-        q, d = zip(*pairs[i:i + batch_size])
-        enc = tok(list(q), list(d), truncation=True, max_length=512,
-                  padding=True, return_tensors="pt").to(device)
+        q, d = zip(*pairs[i : i + batch_size])
+        enc = tok(
+            list(q),
+            list(d),
+            truncation=True,
+            max_length=512,
+            padding=True,
+            return_tensors="pt",
+        ).to(device)
         with torch.no_grad():
             logits = model(**enc).logits[:, 0].float()
         out += torch.sigmoid(logits).cpu().tolist()
@@ -795,7 +1000,9 @@ def rerank_probs(model_name, pairs, batch_size=64, device=None):
 SENT_BREAK = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(*\[]*[A-Z0-9$])")
 ABBREV = re.compile(
     r"\b(?:U\.S|e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|No|Inc|Co|Jr|Sr|St|approx"
-    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.[\"')\]]*$", re.I)
+    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.[\"')\]]*$",
+    re.IGNORECASE,
+)
 CITE_TAG = re.compile(r"\s*\[\d+(?:\s*[,-]\s*\d+)*\]")
 BULLET = re.compile(r"^\s*(?:#+\s*|[-*+]\s+|\d+[.)]\s+)")
 
@@ -808,10 +1015,10 @@ def split_sentences(text):
             continue
         start = 0
         for m in SENT_BREAK.finditer(line):
-            piece = line[start:m.start()].strip()
+            piece = line[start : m.start()].strip()
             if ABBREV.search(piece):
                 continue
-            out.append(line[start:m.start()].strip())
+            out.append(line[start : m.start()].strip())
             start = m.end()
         out.append(line[start:].strip())
     return [s for s in out if s]
@@ -827,27 +1034,38 @@ def clean_sentence(s):
 HALF = r"(?:\.5|\s?1/2|\s?½|\s+and\s+a\s+half)"
 MONEY_RE = re.compile(
     r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
-    r"(?:\s?(?:k|K|M|B|million|billion|thousand)\b)?")
+    r"(?:\s?(?:k|K|M|B|million|billion|thousand)\b)?"
+)
 PERCENT_RE = re.compile(r"(?<![\d.,])(\d+(?:\.\d+)?)\s?(?:%|percent\b)")
-NOT_AGE = (r"(?!\s*(?:years?(?!\s+old)|months?|days?|weeks?|times|percent"
-           r"|%|employees|hours))")
+NOT_AGE = (
+    r"(?!\s*(?:years?(?!\s+old)|months?|days?|weeks?|times|percent"
+    r"|%|employees|hours))"
+)
 AGE_RE = re.compile(
     rf"\b(?:ages?|aged|turns?|turning|reach(?:es|ing)?|until|before|after"
     rf"|over|under)\s+(\d{{2}}{HALF}?)(?![\d%/]|,\d){NOT_AGE}"
     rf"|\b(\d{{2}}{HALF}?)(?=\s*(?:years?\s+old|-year-old|or\s+older"
     rf"|and\s+older|or\s+over|\+))"
-    rf"|\b(59{HALF})")
+    rf"|\b(59{HALF})"
+)
 YEAR_FACT_RE = re.compile(r"(?<![\d$,.])(19[5-9]\d|20[0-4]\d)(?![\d%]|,\d)")
 PERMISSION_RE = re.compile(
     r"\b(?:can(?:not|'t|’t|\s+not)?|must|may\s+not|not\s+allowed"
-    r"|penalty[- ]free|tax[- ]free)\b", re.I)
+    r"|penalty[- ]free|tax[- ]free)\b",
+    re.IGNORECASE,
+)
 AGE_MAP = {"59.5": "55", "73": "70", "50": "55", "72": "75", "65": "62"}
 TYPE_ORDER = ["dollar", "percent", "age", "year", "negation"]
 
 
 def candidate_types(s):
-    checks = [("dollar", MONEY_RE), ("percent", PERCENT_RE), ("age", AGE_RE),
-              ("year", YEAR_FACT_RE), ("negation", PERMISSION_RE)]
+    checks = [
+        ("dollar", MONEY_RE),
+        ("percent", PERCENT_RE),
+        ("age", AGE_RE),
+        ("year", YEAR_FACT_RE),
+        ("negation", PERMISSION_RE),
+    ]
     return [t for t, pat in checks if pat.search(s)]
 
 
@@ -870,7 +1088,8 @@ def shift_number(raw, factor):
         trailing = len(s) - len(s.rstrip("0"))
         step = Decimal(10) ** min(trailing, max(0, digits - 2))
     scaled = (v * Decimal(str(factor)) / step).quantize(
-        Decimal(1), rounding=ROUND_HALF_UP)
+        Decimal(1), rounding=ROUND_HALF_UP
+    )
     new = scaled * step
     if new == v:
         new = v + step if factor > 1 else v - step
@@ -923,34 +1142,41 @@ PLURAL_SUBJECTS = {"you", "we", "they", "i", "people", "both", "all"}
 
 
 def must_flip(s, m):
-    prev = re.findall(r"[A-Za-z']+", s[:m.start()])
+    prev = re.findall(r"[A-Za-z']+", s[: m.start()])
     p = prev[-1].lower() if prev else ""
-    plural = p in PLURAL_SUBJECTS or (p.endswith("s") and p not in
-                                      {"is", "this", "us", "plus", "its"})
+    plural = p in PLURAL_SUBJECTS or (
+        p.endswith("s") and p not in {"is", "this", "us", "plus", "its"}
+    )
     return "do not have to" if plural else "does not have to"
 
 
 def penalty_free_flip(s, m):
-    prev = re.findall(r"[A-Za-z']+", s[:m.start()])
+    prev = re.findall(r"[A-Za-z']+", s[: m.start()])
     p = prev[-1].lower() if prev else ""
     attributive = p in {"a", "an", "the", "your", "this", "that", "any"}
     return "penalized" if attributive else "subject to a penalty"
 
 
 NEGATION_RULES = [
-    (re.compile(r"\bpenalty[- ]free\b", re.I), penalty_free_flip),
-    (re.compile(r"\bsubject to an? penalty\b", re.I), "penalty free"),
-    (re.compile(r"\btax[- ]free\b", re.I), "taxable"),
-    (re.compile(r"\btaxable\b", re.I), "tax-free"),
-    (re.compile(r"\bnot allowed\b", re.I), "allowed"),
-    (re.compile(r"\bmay not\b", re.I), "may"),
-    (re.compile(r"\b(?:cannot|can't|can’t|can not)\b", re.I), "can"),
-    (re.compile(r"\bcan\b", re.I), "cannot"),
-    (re.compile(r"\b(?:do|does) not have to\b|\b(?:don't|doesn't|"
-                r"don’t|doesn’t) have to\b", re.I), "must"),
-    (re.compile(r"\bmust\b(?!\s+not)", re.I), must_flip),
-    (re.compile(r"\b(?:is not|isn't|isn’t)\b", re.I), "is"),
-    (re.compile(r"\bis\b(?!\s+not)", re.I), "is not"),
+    (re.compile(r"\bpenalty[- ]free\b", re.IGNORECASE), penalty_free_flip),
+    (re.compile(r"\bsubject to an? penalty\b", re.IGNORECASE), "penalty free"),
+    (re.compile(r"\btax[- ]free\b", re.IGNORECASE), "taxable"),
+    (re.compile(r"\btaxable\b", re.IGNORECASE), "tax-free"),
+    (re.compile(r"\bnot allowed\b", re.IGNORECASE), "allowed"),
+    (re.compile(r"\bmay not\b", re.IGNORECASE), "may"),
+    (re.compile(r"\b(?:cannot|can't|can’t|can not)\b", re.IGNORECASE), "can"),
+    (re.compile(r"\bcan\b", re.IGNORECASE), "cannot"),
+    (
+        re.compile(
+            r"\b(?:do|does) not have to\b|\b(?:don't|doesn't|"
+            r"don’t|doesn’t) have to\b",
+            re.IGNORECASE,
+        ),
+        "must",
+    ),
+    (re.compile(r"\bmust\b(?!\s+not)", re.IGNORECASE), must_flip),
+    (re.compile(r"\b(?:is not|isn't|isn’t)\b", re.IGNORECASE), "is"),
+    (re.compile(r"\bis\b(?!\s+not)", re.IGNORECASE), "is not"),
 ]
 
 
@@ -962,18 +1188,24 @@ def corrupt_negation(s):
         new = rep(s, m) if callable(rep) else rep
         if m.group(0)[0].isupper():
             new = new[0].upper() + new[1:]
-        return s[:m.start()] + new + s[m.end():]
+        return s[: m.start()] + new + s[m.end() :]
     return None
 
 
-MONEY_SCALE = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6,
-               "b": 1e9, "billion": 1e9}
+MONEY_SCALE = {
+    "k": 1e3,
+    "thousand": 1e3,
+    "m": 1e6,
+    "million": 1e6,
+    "b": 1e9,
+    "billion": 1e9,
+}
 
 
 def money_values(s):
     out = []
     for m in MONEY_RE.finditer(s):
-        unit = m.group(0)[m.end(1) - m.start(0):].strip().lower()
+        unit = m.group(0)[m.end(1) - m.start(0) :].strip().lower()
         num = float(m.group(1).replace(",", ""))
         out.append(num * MONEY_SCALE.get(unit, 1))
     return out
@@ -1003,10 +1235,13 @@ def try_corrupt(s):
     new, why = corrupt_dollar(s)
     if why:
         return None, why
-    rules = [("dollar", lambda x: new),
-             ("percent", lambda x: corrupt_number(x, PERCENT_RE)),
-             ("age", corrupt_age), ("year", corrupt_year),
-             ("negation", corrupt_negation)]
+    rules = [
+        ("dollar", lambda x: new),
+        ("percent", lambda x: corrupt_number(x, PERCENT_RE)),
+        ("age", corrupt_age),
+        ("year", corrupt_year),
+        ("negation", corrupt_negation),
+    ]
     for kind, fn in rules:
         out = fn(s)
         if out and out != s:
@@ -1035,16 +1270,18 @@ class NLI:
             AutoTokenizer,
         )
 
-        self.device = device or ("cuda" if torch.cuda.is_available()
-                                 else "cpu")
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.tok = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModelForSequenceClassification.from_pretrained(
-            model_name).to(self.device).eval()
-        labels = {v.lower(): k for k, v in
-                  self.model.config.id2label.items()}
+        self.model = (
+            AutoModelForSequenceClassification.from_pretrained(model_name)
+            .to(self.device)
+            .eval()
+        )
+        labels = {v.lower(): k for k, v in self.model.config.id2label.items()}
         self.ent = next(k for n, k in labels.items() if n.startswith("entail"))
-        self.con = next(k for n, k in labels.items()
-                        if n.startswith("contradict"))
+        self.con = next(
+            k for n, k in labels.items() if n.startswith("contradict")
+        )
         self.batch_size = batch_size
         self.cache = {}
 
@@ -1063,7 +1300,7 @@ class NLI:
                 units.append((s, len(ids)))
                 continue
             for i in range(0, len(ids), room):
-                piece = self.tok.decode(ids[i:i + room]).strip()
+                piece = self.tok.decode(ids[i : i + room]).strip()
                 units.append((piece, min(room, len(ids) - i)))
         out, cur, n = [], [], 0
         for s, k in units:
@@ -1083,16 +1320,23 @@ class NLI:
 
         out = []
         for i in range(0, len(premises), self.batch_size):
-            enc = self.tok(premises[i:i + self.batch_size],
-                           hypotheses[i:i + self.batch_size],
-                           truncation="only_first",
-                           max_length=NLI_MAX_LENGTH, padding=True,
-                           return_tensors="pt").to(self.device)
+            enc = self.tok(
+                premises[i : i + self.batch_size],
+                hypotheses[i : i + self.batch_size],
+                truncation="only_first",
+                max_length=NLI_MAX_LENGTH,
+                padding=True,
+                return_tensors="pt",
+            ).to(self.device)
             with torch.no_grad():
                 probs = self.model(**enc).logits.float().softmax(-1).cpu()
             for p in probs.tolist():
-                out.append({"entail": round(p[self.ent], 4),
-                            "contra": round(p[self.con], 4)})
+                out.append(
+                    {
+                        "entail": round(p[self.ent], 4),
+                        "contra": round(p[self.con], 4),
+                    }
+                )
         return out
 
 
@@ -1118,34 +1362,40 @@ def year_mismatch(sentence, window):
     return bool(s and w and not s <= w)
 
 
-def verify_answer(answer, retriever, nli, k=4, entail=VERIFY_ENTAIL,
-                  contra=VERIFY_CONTRA):
+def verify_answer(
+    answer, retriever, nli, k=4, entail=VERIFY_ENTAIL, contra=VERIFY_CONTRA
+):
     rows = []
     for c in fact_candidates(answer, nli):
         hits = retriever.search(c["hypothesis"], k=k)
-        wins = [(int(h["chunk_id"]), w) for _, h in hits.iterrows()
-                for w in nli.windows(int(h["chunk_id"]), h["header"],
-                                     h["text"])]
+        wins = [
+            (int(h["chunk_id"]), w)
+            for _, h in hits.iterrows()
+            for w in nli.windows(int(h["chunk_id"]), h["header"], h["text"])
+        ]
         if not wins:
             continue
-        scores = nli.score([w for _, w in wins],
-                           [c["hypothesis"]] * len(wins))
+        scores = nli.score([w for _, w in wins], [c["hypothesis"]] * len(wins))
         best = max(range(len(wins)), key=lambda i: scores[i]["entail"])
-        ok = (scores[best]["entail"] >= entail
-              and scores[best]["contra"] < contra)
+        ok = scores[best]["entail"] >= entail and scores[best]["contra"] < contra
         reason = "" if ok else "not_entailed"
         if ok and year_mismatch(c["hypothesis"], wins[best][1]):
             ok, reason = False, "year_mismatch"
-        rows.append({**c, "verified": ok, "reason": reason,
-                     "chunk_id": wins[best][0],
-                     "window": wins[best][1] if ok else "",
-                     "entail": scores[best]["entail"],
-                     "contra": scores[best]["contra"]})
+        rows.append(
+            {
+                **c,
+                "verified": ok,
+                "reason": reason,
+                "chunk_id": wins[best][0],
+                "window": wins[best][1] if ok else "",
+                "entail": scores[best]["entail"],
+                "contra": scores[best]["contra"],
+            }
+        )
     return rows
 
 
-def corrupt_answer(answer, verified, nli, max_pairs=2,
-                   entail=CORRUPT_ENTAIL):
+def corrupt_answer(answer, verified, nli, max_pairs=2, entail=CORRUPT_ENTAIL):
     options, reasons = [], []
     for i, v in enumerate(verified):
         c, why = try_corrupt(v["sentence"])
@@ -1165,30 +1415,46 @@ def corrupt_answer(answer, verified, nli, max_pairs=2,
         if sc["entail"] >= entail:
             reasons.append("entailment_not_dropped")
             continue
-        pairs.append({"corruption_type": kind,
-                      "original_sentence": v["sentence"],
-                      "corrupted_sentence": bad,
-                      "evidence": v["window"], "chunk_id": v["chunk_id"],
-                      "entail_before": v["entail"],
-                      "contra_before": v["contra"],
-                      "entail_after": sc["entail"],
-                      "contra_after": sc["contra"],
-                      "rejected": answer.replace(v["sentence"], bad, 1)})
+        pairs.append(
+            {
+                "corruption_type": kind,
+                "original_sentence": v["sentence"],
+                "corrupted_sentence": bad,
+                "evidence": v["window"],
+                "chunk_id": v["chunk_id"],
+                "entail_before": v["entail"],
+                "contra_before": v["contra"],
+                "entail_after": sc["entail"],
+                "contra_after": sc["contra"],
+                "rejected": answer.replace(v["sentence"], bad, 1),
+            }
+        )
     return pairs, reasons
 
 
 def format_pair_sample(x, passage_chars=300):
-    out = ["=" * 80, f"ID: {x['example_id']}  TYPE: {x['corruption_type']}",
-           "Q: " + x["question"][:400], "", "PASSAGES:"]
+    out = [
+        "=" * 80,
+        f"ID: {x['example_id']}  TYPE: {x['corruption_type']}",
+        "Q: " + x["question"][:400],
+        "",
+        "PASSAGES:",
+    ]
     chunks = split_passages(x["passages"])
     if not chunks:
         out.append("- none")
     for p in chunks.values():
         out.append(" ".join(p.split())[:passage_chars])
-    out += ["", "ORIGINAL: " + x["original_sentence"],
-            "CORRUPTED: " + x["corrupted_sentence"],
-            "EVIDENCE: " + " ".join(x["evidence"].split()),
-            (f"NLI before: entail {x['entail_before']:.3f} "
-             f"contra {x['contra_before']:.3f}  after: entail "
-             f"{x['entail_after']:.3f} contra {x['contra_after']:.3f}"), ""]
+    out += [
+        "",
+        "ORIGINAL: " + x["original_sentence"],
+        "CORRUPTED: " + x["corrupted_sentence"],
+        "EVIDENCE: " + " ".join(x["evidence"].split()),
+        (
+            f"NLI before: entail {x['entail_before']:.3f} "
+            f"contra {x['contra_before']:.3f}  after: entail "
+            f"{x['entail_after']:.3f} contra {x['contra_after']:.3f}"
+        ),
+        "",
+    ]
     return "\n".join(out)

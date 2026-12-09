@@ -17,4 +17,7 @@ print("indexed", len(chunks), "chunks", flush=True)
 rate, detail = r.retrieval_hit_rate(retriever)
 detail.to_csv(f"{RAG}/retrieval_check.csv", index=False)
 print("retrieval hit rate at 5:", round(rate, 3), flush=True)
-print(detail[["hit", "expected", "query", "top1"]].to_string(index=False), flush=True)
+print(
+    detail[["hit", "expected", "query", "top1"]].to_string(index=False),
+    flush=True,
+)

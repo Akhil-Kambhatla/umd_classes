@@ -25,13 +25,22 @@ for start in range(0, len(train), CHUNK):
     if os.path.exists(path):
         continue
     part = train.iloc[start:start + CHUNK]
-    ans = u.generate_answers(model, tok, part["question"].tolist(), batch_size=64, seed=start)
-    df = pd.DataFrame({"question_id": part["question_id"].values,
-                       "answer_a": [a[0] for a in ans], "answer_b": [a[1] for a in ans]})
+    ans = u.generate_answers(
+        model, tok, part["question"].tolist(), batch_size=64, seed=start
+    )
+    df = pd.DataFrame(
+        {
+            "question_id": part["question_id"].values,
+            "answer_a": [a[0] for a in ans],
+            "answer_b": [a[1] for a in ans],
+        }
+    )
     u.save_jsonl(df, path)
     print("saved", start, flush=True)
 
-answers = pd.concat([u.load_jsonl(p) for p in sorted(glob.glob(f"{OUT}/answers/chunk_*.jsonl"))])
+answers = pd.concat(
+    [u.load_jsonl(p) for p in sorted(glob.glob(f"{OUT}/answers/chunk_*.jsonl"))]
+)
 merged = train.merge(answers, on="question_id")
 pairs = u.build_pairs(merged, merged[["answer_a", "answer_b"]].values.tolist())
 u.save_jsonl(pairs, f"{OUT}/pairs.jsonl")
