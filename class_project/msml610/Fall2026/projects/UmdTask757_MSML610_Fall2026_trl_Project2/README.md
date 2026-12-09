@@ -86,7 +86,8 @@ Main findings, as stated in `trl.example.ipynb`:
   full example pairs, and `samples.txt`
 - `results/train_v4/`: `log_history.json` and `metrics.json` for the v4 SFT,
   DPO and reward models at both sizes
-- `results/manual_audit.csv`: hand labels for 40 NLI flagged sentences
+- `results/manual_audit.csv`: hand labels for 40 NLI flagged sentences;
+  `cluster/audit_sample.py` reproduces which sentences were sampled
 - `cluster/`: scripts that ran on the UMIACS Nexus Slurm cluster
   - v1: `generate_pairs.py`, `train_models.py`, `evaluate.py`
   - v2: `generate_judge_pairs.py`, `train_v2.sbatch`, `final_eval.py`
@@ -95,13 +96,16 @@ Main findings, as stated in `trl.example.ipynb`:
   - v4 data, training and evaluation: `v4_build_data.py`, `v4_train.py`,
     `v4_final_eval.py`, one `v4_*.sbatch` file per stage
   - disk cleanup: `hf_delete.py`
-  - each `.py` script except `build_corpus.py` and `hf_delete.py` has a
-    matching `.sbatch` file
+  - manual audit sample: `audit_sample.py`
+  - each `.py` script except `build_corpus.py`, `hf_delete.py` and
+    `audit_sample.py` has a matching `.sbatch` file
 - `pytest.ini`: test settings for this folder and the `slow` marker
 - `test/`: unit and end to end tests
   - `test_v4_build_data.py`, `test_v4_train.py`, `test_v4_final_eval.py`:
     the v4 pipeline on tiny test models
   - `test_hf_delete.py`: cache cleanup on a fake Hugging Face cache
+  - `test_audit_sample.py`: the audit sample matches
+    `results/manual_audit.csv`
   - `test_notebooks.py`: runs both notebooks with `nbconvert`
 - Docker files: `Dockerfile`, `requirements.txt`, `docker_build.sh`,
   `docker_jupyter.sh`, `docker_bash.sh`, `docker_cmd.sh`, `docker_exec.sh`,
@@ -209,6 +213,15 @@ specific to our scratch space and need editing for another user.
   3. `v4_eval_judge.sbatch`: phi-4 scores and quiz grading (2 GPUs)
   4. `v4_eval_nli.sbatch`: NLI support and contradiction per sentence
   5. `v4_eval_summarize.sbatch`: `summary.csv`, `summary.md`, `examples.md`
+  6. `python cluster/audit_sample.py <model> [results_dir]`: prints the
+     number of NLI "contradicted" sentences and the 20 sampled for the manual
+     audit (seed 42, in the order labeled in `results/manual_audit.csv`); the
+     folder defaults to `$TRL_OUT/final_v4`, and the repo copy works too:
+
+     ```bash
+     python cluster/audit_sample.py v4_sft_1.5b results/final_v4
+     python cluster/audit_sample.py base_1.5b_rag results/final_v4
+     ```
 
 Example: train the 0.5B student and shard the answer writing over 4 jobs.
 
@@ -375,7 +388,8 @@ TRL_NUM_SHARDS=4 sbatch --array=0-3 cluster/v4_write.sbatch
   - v3 distillation from a finance expert model
   - v4 retrieval over a public domain library and NLI verified fact pairs
   - a judge from a third model family (phi-4)
-  - a manual audit of 40 NLI flagged sentences
+  - a manual audit of 40 NLI flagged sentences, sampled reproducibly by
+    `cluster/audit_sample.py`
 
 ## Limitations
 

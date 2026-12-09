@@ -492,6 +492,10 @@ display(u.nli_table(summary))
 #   correct in the year of the question is labeled `false_alarm` with
 #   category "correct for question year"
 # - The labels are in `results/manual_audit.csv`
+# - `cluster/audit_sample.py` reproduces the sample: it collects every
+#   "contradicted" sentence of a model in file order, sets `random.seed(42)`
+#   and draws 20; for example
+#   `python cluster/audit_sample.py v4_sft_1.5b results/final_v4`
 
 # %%
 audit = u.load_manual_audit()
