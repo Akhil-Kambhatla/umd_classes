@@ -14,76 +14,96 @@
 # ---
 
 # %% [markdown]
-# # Learn TRL in 60 Minutes
+# # trl API Overview
 #
-# - `trl` (Transformer Reinforcement Learning) is the Hugging Face library for
-#   post-training language models: teaching a model that already knows
-#   language to behave in a specific way
-# - It solves a hard problem: many goals, like "be careful with money
-#   advice", are easy to judge but hard to write as a loss function
-# - One library covers the whole recipe:
-#   - `SFTTrainer`: copy good examples
-#   - `RewardTrainer`: learn to score answers from good/bad pairs
-#   - `DPOTrainer`: learn directly from good/bad pairs
-#   - `GRPOTrainer`: reinforcement learning against any reward function
-# - Every demo uses `SmolLM2-135M-Instruct`, a 135 million parameter model,
-#   and a handful of finance examples, so the notebook runs on a laptop CPU
-# - The goal here is to learn the API and watch the training signals move,
-#   not to build a good advisor; `trl.example.ipynb` does that at full scale
-# - Version used: `trl==1.19.0`
-
-# %% [markdown]
-# ## Setup
+# - This notebook explores the `trl` library through 8 small investing questions,
+#   each with a careful and an overconfident answer, on
+#   `SmolLM2-135M-Instruct`, a 135 million parameter model
+#   - Every demo runs on a laptop CPU
+#   - The goal is to learn the API and watch the training signals move, not to
+#     build a good advisor; `trl.example.ipynb` does that at full scale
+#   - Version used: `trl==1.19.0`
+# - The pedagogical arc:
+#   - The post-training recipe and the base model before any training
+#   - Supervised fine-tuning with `SFTTrainer`
+#   - Reward modeling with `RewardTrainer`
+#   - Direct preference optimization with `DPOTrainer`
+#   - Reinforcement learning with `GRPOTrainer`
+#   - Where `PPOTrainer` went, and how `trl` compares with `trlx`
 
 # %%
+# %load_ext autoreload
+# %autoreload 2
+
 import logging
-import os
 import warnings
 
-os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-
+import datasets
 import huggingface_hub
 import pandas as pd
 import torch
 import transformers
 import trl
-import trl_utils as u
-from datasets import Dataset
-from IPython.display import display
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
+# %%
+try:
+    import helpers.hnotebook as hnotebook
+except ImportError:
+    hnotebook = None
+    print("hnotebook not found: using the plain logging setup")
+
+import trl_utils as utils
+
+if hnotebook is None:
+    logging.basicConfig(level=logging.WARNING)
+else:
+    hnotebook.config_notebook()
+_LOG = logging.getLogger(__name__)
+utils.init_loggers(_LOG)
 warnings.filterwarnings("ignore")
 transformers.logging.set_verbosity_error()
 huggingface_hub.utils.disable_progress_bars()
-logging.basicConfig(level=logging.WARNING)
-for name in ["httpx", "httpx2", "huggingface_hub", "urllib3", "filelock"]:
-    logging.getLogger(name).setLevel(logging.WARNING)
-_LOG = logging.getLogger(__name__)
-_LOG.setLevel(logging.INFO)
+transformers.utils.logging.disable_progress_bar()
 
-MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
-DEVICE_ARGS = {} if torch.cuda.is_available() else {"use_cpu": True}
-COMMON = dict(
-    report_to=[],
-    save_strategy="no",
-    logging_steps=1,
-    seed=0,
-    gradient_checkpointing=True,
-    **DEVICE_ARGS,
-)
-print(
-    "trl",
-    trl.__version__,
-    "| transformers",
-    transformers.__version__,
-    "| torch",
-    torch.__version__,
-)
-print("GPU available:", torch.cuda.is_available())
+try:
+    from IPython.display import display
+except ImportError:
+    display = print
+
+# %% [markdown]
+# ## Library Overview
+#
+# - **What problem it solves**:
+#   - `trl` (Transformer Reinforcement Learning) is the Hugging Face library for
+#     post-training language models
+#   - Post-training teaches a model that already knows language to behave in a
+#     specific way
+#   - Many goals, like "be careful with money advice", are easy to judge but hard
+#     to write as a loss function
+# - **Key abstraction**: a trainer plus its config
+#   - Each stage of the recipe is a `*Trainer` class configured by a matching
+#     `*Config` class
+#   - The dataset columns tell the trainer what to learn
+# - **Mental model**:
+#
+# | Object | Description | Comments |
+# |--------|-------------|----------|
+# | `SFTConfig`, `SFTTrainer` | Supervised fine-tuning: copy good examples | Columns `prompt` + `completion`, or `messages` |
+# | `RewardConfig`, `RewardTrainer` | Learn to score answers from good/bad pairs | Columns `prompt` + `chosen` + `rejected`; 1-number output head |
+# | `DPOConfig`, `DPOTrainer` | Learn directly from good/bad pairs | Same columns as reward modeling; `beta` limits drift |
+# | `GRPOConfig`, `GRPOTrainer` | Reinforcement learning against reward functions | Column `prompt`; `reward_funcs` are plain Python |
+# | `trainer.state.log_history` | Logged training signals | Read by `utils.plot_logs()` |
+#
+# - **Key classes**:
+#   - `SFTTrainer`: imitate good answers
+#   - `RewardTrainer`: learn a score where good > bad
+#   - `DPOTrainer`: raise the chance of good answers, lower bad ones
+#   - `GRPOTrainer`: sample answers, reward them, update by group advantage
 
 # %% [markdown]
 # # Part 1: The Post-Training Recipe
-#
+
+# %% [markdown]
 # - Pretraining teaches a model to predict the next word on internet text
 # - Post-training shapes how it answers:
 #
@@ -98,46 +118,111 @@ print("GPU available:", torch.cuda.is_available())
 # - The demo data: 8 investing questions, each with a careful answer and an
 #   overconfident answer
 
+# %% [markdown]
+# ## Cell 1.1: Library versions and hardware
+
+# %%
+print("trl.__version__=", trl.__version__)
+print("transformers.__version__=", transformers.__version__)
+print("torch.__version__=", torch.__version__)
+print("torch.cuda.is_available()=", torch.cuda.is_available())
+
+# %% [markdown]
+# ## Cell 1.2: Settings shared by every trainer
+#
+# - `MODEL` is the base model every demo starts from
+# - `COMMON` holds the config arguments that all four `*Config` classes share:
+#   - No experiment tracker and no checkpoints
+#   - Log every step, with a fixed seed
+#   - Gradient checkpointing, and the CPU when no GPU is available
+
+# %%
+MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
+DEVICE_ARGS = {} if torch.cuda.is_available() else {"use_cpu": True}
+COMMON = dict(
+    report_to=[],
+    save_strategy="no",
+    logging_steps=1,
+    seed=0,
+    gradient_checkpointing=True,
+    **DEVICE_ARGS,
+)
+print("MODEL=", MODEL)
+print("COMMON=", COMMON)
+
+# %% [markdown]
+# ## Cell 1.3: The demo data
+
 # %%
 demo = pd.DataFrame(
-    u.DEMO_EXAMPLES,
+    utils.DEMO_EXAMPLES,
     columns=["question", "careful_answer", "overconfident_answer"],
 )
 display(demo.head(3))
-print(
-    "Caution score of careful answers:",
-    [u.caution_score(a) for a in demo["careful_answer"]],
-)
-print(
-    "Caution score of overconfident answers:",
-    [u.caution_score(a) for a in demo["overconfident_answer"]],
-)
 
 # %% [markdown]
-# ## The base model before any training
+# ## Cell 1.4: Caution scores of careful and overconfident answers
+#
+# - `caution_score` is the keyword rule from `trl_utils.py`:
+#   - It adds points for caution and concrete terms
+#   - It subtracts points for overconfident terms
 
 # %%
-tok = AutoTokenizer.from_pretrained(MODEL)
-base = AutoModelForCausalLM.from_pretrained(MODEL)
-print(u.DEMO_TEST_QUESTION)
-print("\nBASE:", u.chat_answer(base, tok, u.DEMO_TEST_QUESTION))
+careful_scores = [utils.caution_score(a) for a in demo["careful_answer"]]
+overconfident_scores = [
+    utils.caution_score(a) for a in demo["overconfident_answer"]
+]
+print("careful_scores=", careful_scores)
+print("overconfident_scores=", overconfident_scores)
+
+# %% [markdown]
+# ## Cell 1.5: Load the base model
+
+# %%
+tok = transformers.AutoTokenizer.from_pretrained(MODEL)
+base = transformers.AutoModelForCausalLM.from_pretrained(MODEL)
+print("base.num_parameters()=", base.num_parameters())
+
+# %% [markdown]
+# ## Cell 1.6: The base model before any training
+
+# %%
+print("utils.DEMO_TEST_QUESTION=", utils.DEMO_TEST_QUESTION)
+print("base answer=", utils.chat_answer(base, tok, utils.DEMO_TEST_QUESTION))
 
 # %% [markdown]
 # # Part 2: Supervised Fine-Tuning with `SFTTrainer`
-#
+
+# %% [markdown]
 # - SFT is plain next-word training on examples you like
 # - TRL accepts two dataset formats:
 #   - `messages`: a whole chat, all tokens are trained
-#   - `prompt` and `completion`: only the completion tokens are trained, which
-#     is what we want (the model should learn to answer, not to ask)
-# - Key settings in `SFTConfig`: `learning_rate`, `num_train_epochs` or
-#   `max_steps`, `per_device_train_batch_size`, `max_length` (longer examples
-#   are truncated)
+#   - `prompt` and `completion`: only the completion tokens are trained
+#     - This is what we want: the model should learn to answer, not to ask
+# - Key settings in `SFTConfig`:
+#   - `learning_rate`
+#   - `num_train_epochs` or `max_steps`
+#   - `per_device_train_batch_size`
+#   - `max_length`: longer examples are truncated
+
+# %% [markdown]
+# ## Cell 2.1: The `SFTConfig` interface
 
 # %%
-sft_ds = Dataset.from_pandas(u.demo_sft_df(), preserve_index=False)
-print(sft_ds)
-print(sft_ds[0])
+utils.print_obj_info(trl.SFTConfig)
+
+# %% [markdown]
+# ## Cell 2.2: Build the SFT dataset
+
+# %%
+sft_ds = datasets.Dataset.from_pandas(
+    utils.cell2_2_demo_sft_df(), preserve_index=False
+)
+print("sft_ds=", sft_ds)
+print("sft_ds[0]=", sft_ds[0])
+
+# %% [markdown]
+# ## Cell 2.3: Configure and train with `SFTTrainer`
 
 # %%
 sft_args = trl.SFTConfig(
@@ -150,28 +235,46 @@ sft_args = trl.SFTConfig(
     **COMMON,
 )
 sft_trainer = trl.SFTTrainer(model=MODEL, args=sft_args, train_dataset=sft_ds)
-sft_trainer.train()
-u.plot_logs(sft_trainer, ["loss", "mean_token_accuracy"], "SFT")
+sft_output = sft_trainer.train()
+print("sft_output.training_loss=", sft_output.training_loss)
+
+# %% [markdown]
+# ## Cell 2.4: SFT training signals
 
 # %%
-print("SFT:", u.chat_answer(sft_trainer.model, tok, u.DEMO_TEST_QUESTION))
+utils.plot_logs(sft_trainer, ["loss", "mean_token_accuracy"], "SFT")
+
+# %% [markdown]
+# ## Cell 2.5: The SFT answer
+
+# %%
+print(
+    "SFT answer=",
+    utils.chat_answer(sft_trainer.model, tok, utils.DEMO_TEST_QUESTION),
+)
+
+# %% [markdown]
+# ## Cell 2.6: Release the SFT model
+
+# %%
 del sft_trainer, base
-print("peak memory so far (MB):", u.free_memory())
+print("peak memory so far (MB)=", utils.free_memory())
 
 # %% [markdown]
 # **Key observations**
 # - The loss falls quickly because 8 examples are easy to memorize
-# - `mean_token_accuracy` is the share of next words the model guesses right
-#   on the training answers
-# - SFT copies style; it cannot tell the model what not to do, which is why
-#   the next stages use bad answers too
-# - The SFT answer contradicts itself: "Gold is a safe investment", then "it's
-#   not a stable asset"; 8 examples teach the tone of a careful answer, not
-#   correct facts
+# - `mean_token_accuracy` is the share of next words the model guesses right on
+#   the training answers
+# - SFT copies style; it cannot tell the model what not to do
+#   - This is why the next stages use bad answers too
+# - The SFT answer contradicts itself:
+#   - It says "Gold is a safe investment", then "it's not a stable asset"
+#   - 8 examples teach the tone of a careful answer, not correct facts
 
 # %% [markdown]
 # # Part 3: Reward Modeling with `RewardTrainer`
-#
+
+# %% [markdown]
 # - A reward model reads a prompt and an answer and outputs one number
 # - It is trained on pairs with the Bradley-Terry loss:
 #   `loss = -log(sigmoid(score(chosen) - score(rejected)))`
@@ -180,8 +283,25 @@ print("peak memory so far (MB):", u.free_memory())
 # - `RewardTrainer` loads the model with a 1-number output head
 #   (`AutoModelForSequenceClassification` with `num_labels=1`)
 
+# %% [markdown]
+# ## Cell 3.1: The `RewardConfig` interface
+
 # %%
-pair_ds = Dataset.from_pandas(u.demo_pairs_df(), preserve_index=False)
+utils.print_obj_info(trl.RewardConfig)
+
+# %% [markdown]
+# ## Cell 3.2: Build the preference pair dataset
+
+# %%
+pair_ds = datasets.Dataset.from_pandas(
+    utils.cell3_2_demo_pairs_df(), preserve_index=False
+)
+print("pair_ds=", pair_ds)
+
+# %% [markdown]
+# ## Cell 3.3: Configure and train with `RewardTrainer`
+
+# %%
 rm_args = trl.RewardConfig(
     output_dir="outputs/api_rm",
     max_steps=10,
@@ -192,12 +312,21 @@ rm_args = trl.RewardConfig(
     **COMMON,
 )
 rm_trainer = trl.RewardTrainer(model=MODEL, args=rm_args, train_dataset=pair_ds)
-rm_trainer.train()
-u.plot_logs(rm_trainer, ["loss", "accuracy", "margin"], "Reward model")
+rm_output = rm_trainer.train()
+print("rm_output.training_loss=", rm_output.training_loss)
+
+# %% [markdown]
+# ## Cell 3.4: Reward model training signals
+
+# %%
+utils.plot_logs(rm_trainer, ["loss", "accuracy", "margin"], "Reward model")
+
+# %% [markdown]
+# ## Cell 3.5: Score a careful and an overconfident answer
 
 # %%
 rm_trainer.model.config.pad_token_id = rm_trainer.processing_class.pad_token_id
-prompt = [{"role": "user", "content": u.DEMO_TEST_QUESTION}]
+prompt = [{"role": "user", "content": utils.DEMO_TEST_QUESTION}]
 candidates = [
     (
         "Moving everything into gold is risky because gold can fall too. Keep "
@@ -209,36 +338,52 @@ candidates = [
         "recession and you cannot lose."
     ),
 ]
-scores = u.reward_scores(
+scores = utils.reward_scores(
     rm_trainer.model, rm_trainer.processing_class, [prompt, prompt], candidates
 )
 display(pd.DataFrame({"answer": candidates, "reward": scores}))
+
+# %% [markdown]
+# ## Cell 3.6: Release the reward model
+
+# %%
 del rm_trainer
-print("peak memory so far (MB):", u.free_memory())
+print("peak memory so far (MB)=", utils.free_memory())
 
 # %% [markdown]
 # **Key observations**
 # - `accuracy` is the share of training pairs where chosen scores above rejected
 # - `margin` is the average score gap; it grows as the model separates the two
-# - The reward model ranked the careful gold answer above the overconfident
-#   one on this one unseen example: a good sign that it picked up a pattern
-#   beyond the 8 training pairs, but one example is not proof of a general
-#   pattern
+# - The reward model ranked the careful gold answer above the overconfident one
+#   on this one unseen example
+#   - It is a good sign that it picked up a pattern beyond the 8 training pairs
+#   - One example is not proof of a general pattern
 
 # %% [markdown]
 # # Part 4: Direct Preference Optimization with `DPOTrainer`
-#
-# - DPO skips the separate reward model: it pushes the policy to raise the
-#   probability of chosen answers and lower rejected ones, relative to a frozen
-#   copy of itself (the reference model)
+
+# %% [markdown]
+# - DPO skips the separate reward model
+#   - It pushes the policy to raise the probability of chosen answers and lower
+#     rejected ones
+#   - It measures this relative to a frozen copy of itself (the reference model)
 # - `beta` controls how far the model may drift from the reference:
-#   - small `beta`: weak pull back, bigger changes
-#   - large `beta`: stays close to the original model
+#   - Small `beta`: weak pull back, bigger changes
+#   - Large `beta`: stays close to the original model
 # - Logged signals:
 #   - `rewards/chosen` and `rewards/rejected`: how much more (or less) likely
 #     each answer became versus the reference, times `beta`
 #   - `rewards/margins`: chosen minus rejected, should rise
 #   - `rewards/accuracies`: share of pairs with a positive margin
+
+# %% [markdown]
+# ## Cell 4.1: The `DPOConfig` interface
+
+# %%
+utils.print_obj_info(trl.DPOConfig)
+
+# %% [markdown]
+# ## Cell 4.2: Configure and train with `DPOTrainer`
 
 # %%
 dpo_args = trl.DPOConfig(
@@ -252,31 +397,50 @@ dpo_args = trl.DPOConfig(
     **COMMON,
 )
 dpo_trainer = trl.DPOTrainer(model=MODEL, args=dpo_args, train_dataset=pair_ds)
-dpo_trainer.train()
-u.plot_logs(
+dpo_output = dpo_trainer.train()
+print("dpo_output.training_loss=", dpo_output.training_loss)
+
+# %% [markdown]
+# ## Cell 4.3: DPO training signals
+
+# %%
+utils.plot_logs(
     dpo_trainer,
     ["loss", "rewards/margins", "rewards/accuracies"],
     "DPO, beta = 0.1",
 )
 
+# %% [markdown]
+# ## Cell 4.4: The DPO answer
+
 # %%
-print("DPO:", u.chat_answer(dpo_trainer.model, tok, u.DEMO_TEST_QUESTION))
+print(
+    "DPO answer=",
+    utils.chat_answer(dpo_trainer.model, tok, utils.DEMO_TEST_QUESTION),
+)
+
+# %% [markdown]
+# ## Cell 4.5: Release the DPO model
+
+# %%
 del dpo_trainer
-print("peak memory so far (MB):", u.free_memory())
+print("peak memory so far (MB)=", utils.free_memory())
 
 # %% [markdown]
 # **Key observations**
-# - The margin rising means the model now assigns relatively more probability
-#   to careful answers than before training
-# - DPO needs memory for two models (policy and reference) but no sampling
-#   and no reward model, which is why it is the common default today
-# - The full project trained DPO on hundreds to thousands of pairs (1,755 in
-#   v1, 908 in v2, 537 fact pairs in v4); here it is 8 pairs, so changes in
-#   the generated text are small
+# - The margin rising means the model now assigns relatively more probability to
+#   careful answers than before training
+# - DPO needs memory for two models (policy and reference)
+#   - It needs no sampling and no reward model
+#   - This is why it is the common default today
+# - The full project trained DPO on hundreds to thousands of pairs:
+#   - 1,755 in v1, 908 in v2, 537 fact pairs in v4
+#   - Here it is 8 pairs, so changes in the generated text are small
 
 # %% [markdown]
 # # Part 5: Reinforcement Learning with `GRPOTrainer`
-#
+
+# %% [markdown]
 # - RL lets the model write its own answers and rewards the good ones
 # - GRPO (Group Relative Policy Optimization):
 #   - For each prompt, sample a group of answers (`num_generations`)
@@ -284,18 +448,40 @@ print("peak memory so far (MB):", u.free_memory())
 #   - Advantage = how much better an answer is than its group's average
 #   - Increase the probability of above-average answers
 # - No value network is needed, unlike PPO, which makes it simpler and lighter
-# - A reward function is plain Python: it receives the completions and returns
-#   one float per completion; several functions can be combined
-# - KL control: `beta` adds a penalty for drifting away from the reference
-#   model, so the policy cannot exploit the reward with gibberish
+# - A reward function is plain Python:
+#   - It receives the completions and returns one float per completion
+#   - Several functions can be combined
+# - KL control: `beta` adds a penalty for drifting away from the reference model
+#   - The policy cannot exploit the reward with gibberish
+
+# %% [markdown]
+# ## Cell 5.1: The `GRPOConfig` interface
 
 # %%
-print(
-    u.caution_reward([[{"role": "assistant", "content": c}] for c in candidates])
+utils.print_obj_info(trl.GRPOConfig)
+
+# %% [markdown]
+# ## Cell 5.2: A reward function on the two candidate answers
+
+# %%
+candidate_rewards = utils.caution_reward(
+    [[{"role": "assistant", "content": c}] for c in candidates]
 )
+print("candidate_rewards=", candidate_rewards)
+
+# %% [markdown]
+# ## Cell 5.3: Build the prompt dataset
 
 # %%
-grpo_ds = Dataset.from_pandas(u.demo_prompts_df(), preserve_index=False)
+grpo_ds = datasets.Dataset.from_pandas(
+    utils.cell5_3_demo_prompts_df(), preserve_index=False
+)
+print("grpo_ds=", grpo_ds)
+
+# %% [markdown]
+# ## Cell 5.4: Configure and train with `GRPOTrainer`
+
+# %%
 grpo_args = trl.GRPOConfig(
     output_dir="outputs/api_grpo",
     max_steps=8,
@@ -309,27 +495,45 @@ grpo_args = trl.GRPOConfig(
 )
 grpo_trainer = trl.GRPOTrainer(
     model=MODEL,
-    reward_funcs=[u.caution_reward, u.length_reward],
+    reward_funcs=[utils.caution_reward, utils.length_reward],
     args=grpo_args,
     train_dataset=grpo_ds,
 )
-grpo_trainer.train()
-u.plot_logs(grpo_trainer, ["reward", "kl"], "GRPO")
+grpo_output = grpo_trainer.train()
+print("grpo_output.training_loss=", grpo_output.training_loss)
+
+# %% [markdown]
+# ## Cell 5.5: GRPO training signals
 
 # %%
-print("GRPO:", u.chat_answer(grpo_trainer.model, tok, u.DEMO_TEST_QUESTION))
+utils.plot_logs(grpo_trainer, ["reward", "kl"], "GRPO")
+
+# %% [markdown]
+# ## Cell 5.6: The GRPO answer
+
+# %%
+print(
+    "GRPO answer=",
+    utils.chat_answer(grpo_trainer.model, tok, utils.DEMO_TEST_QUESTION),
+)
+
+# %% [markdown]
+# ## Cell 5.7: Release the GRPO model
+
+# %%
 del grpo_trainer
-print("peak memory so far (MB):", u.free_memory())
+print("peak memory so far (MB)=", utils.free_memory())
 
 # %% [markdown]
 # **Key observations**
-# - `reward` is the average total reward of the sampled answers; 8 steps on a
-#   CPU is far too few for a clear trend, so read this cell for the mechanics:
-#   sample a group, score it, update by group advantage
+# - `reward` is the average total reward of the sampled answers
+#   - 8 steps on a CPU is far too few for a clear trend
+#   - Read this cell for the mechanics: sample a group, score it, update by group
+#     advantage
 # - `kl` measures drift from the reference model and starts at zero
 # - Every sampled completion hit the 48 token limit
-#   (`completions/clipped_ratio` = 1), so on CPU the reward partly scores cut
-#   off text
+#   (`completions/clipped_ratio` = 1)
+#   - On CPU the reward partly scores cut off text
 # - The reward function is the whole specification of "good"
 #   - The full project showed what goes wrong with a keyword reward: the model
 #     learned to stuff keywords and invent numbers (reward hacking)
@@ -338,13 +542,15 @@ print("peak memory so far (MB):", u.free_memory())
 
 # %% [markdown]
 # # Part 6: What About `PPOTrainer`?
-#
-# - PPO (Proximal Policy Optimization) is the classic RLHF algorithm: it trains
-#   a policy, a value model and uses a reward model, all at once
-# - In `trl==1.19.0`, `PPOTrainer` is no longer part of the library (we checked
-#   `trl.PPOTrainer` and `trl.experimental`), so the spec's PPO comparison is
-#   done conceptually here; older TRL releases shipped it, which is why the
-#   version must be pinned in the Docker container
+
+# %% [markdown]
+# - PPO (Proximal Policy Optimization) is the classic RLHF algorithm
+#   - It trains a policy and a value model, and uses a reward model, all at once
+# - In `trl==1.19.0`, `PPOTrainer` is no longer part of the library
+#   - We checked `trl.PPOTrainer` and `trl.experimental`
+#   - The spec's PPO comparison is done conceptually here
+#   - Older TRL releases shipped it, which is why the version must be pinned in
+#     the Docker container
 # - Why GRPO replaced it for most uses:
 #
 # | | PPO | GRPO |
@@ -354,14 +560,18 @@ print("peak memory so far (MB):", u.free_memory())
 # | Reward | reward model | any Python function or reward model |
 # | Tuning effort | high | moderate |
 
+# %% [markdown]
+# ## Cell 6.1: Check for `PPOTrainer` in `trl`
+
 # %%
-print("PPOTrainer in trl:", hasattr(trl, "PPOTrainer"))
+print('hasattr(trl, "PPOTrainer")=', hasattr(trl, "PPOTrainer"))
 
 # %% [markdown]
 # # Part 7: TRL vs trlx
-#
-# - `trlx` (CarperAI) was an earlier library for RLHF at scale; it is no longer
-#   actively maintained
+
+# %% [markdown]
+# - `trlx` (CarperAI) was an earlier library for RLHF at scale
+#   - It is no longer actively maintained
 #
 # | | TRL | trlx |
 # |---|---|---|
@@ -371,15 +581,20 @@ print("PPOTrainer in trl:", hasattr(trl, "PPOTrainer"))
 # | Ecosystem | Hugging Face Transformers, PEFT, Accelerate | Transformers plus its own trainer stack |
 # | Status | active, frequent releases | no longer actively maintained |
 #
-# - The idea is the same in both: generate, score with a reward, update the
-#   policy while staying close to a reference model
+# - The idea is the same in both:
+#   - Generate, score with a reward, update the policy
+#   - Stay close to a reference model while doing it
 
 # %% [markdown]
-# # Summary
+# # Summary: The Mental Model
 #
-# - `SFTTrainer`: imitate good answers (`prompt` + `completion`)
-# - `RewardTrainer`: learn a score from `prompt` + `chosen` + `rejected`
-# - `DPOTrainer`: learn from pairs directly, `beta` keeps it close to the start
-# - `GRPOTrainer`: sample, reward with Python functions, update by group advantage
-# - The reward is the whole definition of "good"; if it can be gamed, the
-#   model will game it
+# - Every stage is a `*Config` plus a `*Trainer` plus a dataset with the right
+#   columns:
+#   - `SFTTrainer`: imitate good answers (`prompt` + `completion`)
+#   - `RewardTrainer`: learn a score from `prompt` + `chosen` + `rejected`
+#   - `DPOTrainer`: learn from pairs directly
+#   - `GRPOTrainer`: sample, reward with Python functions, update by group
+#     advantage
+# - `beta` keeps DPO and GRPO close to the starting model
+# - The reward is the whole definition of "good"; if it can be gamed, the model
+#   will game it

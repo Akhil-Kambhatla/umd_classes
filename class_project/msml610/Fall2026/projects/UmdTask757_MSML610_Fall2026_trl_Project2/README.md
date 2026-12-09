@@ -30,7 +30,7 @@ model of the same size that sees the same passages (`base_0.5b_rag` or
 `base_1.5b_rag`). The quiz has 30 true or false statements. "Overconf %" is
 the share of answers with a phrase from the second overconfident list
 (`trl_utils.is_overconfident`), computed from
-`results/final_v4/answers_<model>.jsonl` (section 10 of the notebook).
+`results/final_v4/answers_<model>.jsonl` (Part 10 of the notebook).
 
 | Model           | Overall [95% CI]  | W / T / L vs base | Quiz % | Overconf % |
 |-----------------|-------------------|-------------------|--------|------------|
@@ -81,7 +81,7 @@ Main findings, as stated in `trl.example.ipynb`:
 - `rag_utils.py`: polite crawler, document chunking, hybrid retrieval, NLI
   fact checks and fact pair construction (imported by the cluster scripts and
   the tests)
-- `trl.API.ipynb`, `trl.API.py`: "Learn TRL in 60 Minutes" tutorial with
+- `trl.API.ipynb`, `trl.API.py`: "trl API Overview" tutorial with
   SFT, reward model, DPO and GRPO on `SmolLM2-135M-Instruct` (CPU)
 - `trl.example.ipynb`, `trl.example.py`: the project story from v1 to v4,
   read only from `results/`

@@ -1,8 +1,52 @@
+import inspect
 import json
+import logging
 import re
 from pathlib import Path
 
 import pandas as pd
+
+_LOG = logging.getLogger(__name__)
+
+QUIET_LOGGERS = [
+    "accelerate",
+    "datasets",
+    "filelock",
+    "httpx",
+    "httpx2",
+    "huggingface_hub",
+    "urllib3",
+]
+
+
+def init_loggers(notebook_log):
+    try:
+        import helpers.hnotebook as hnotebo
+    except ImportError:
+        notebook_log.setLevel(logging.INFO)
+    else:
+        hnotebo.init_loggers(notebook_log, utils_log=_LOG)
+    for name in QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+        logging.getLogger(name).propagate = False
+
+
+def print_obj_info(obj):
+    try:
+        import helpers.hintrospection as hintros
+    except ImportError:
+        print(
+            "helpers.hintrospection not found: print_obj_info skipped for",
+            obj.__name__,
+        )
+    else:
+        try:
+            hintros.print_obj_info(obj)
+        except RuntimeError:
+            print("source_file=", inspect.getsourcefile(obj))
+        for name in ["tmp.system_output.txt", "tmp.system_cmd.sh"]:
+            Path(name).unlink(missing_ok=True)
+
 
 DATASET_URL = "https://huggingface.co/datasets/Akhil-Theerthala/Personal-Finance-Queries/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet"
 CATEGORIES = ["Investing & Wealth Building", "Retirement Planning"]
@@ -1099,7 +1143,7 @@ DEMO_TEST_QUESTION = (
 )
 
 
-def demo_sft_df():
+def cell2_2_demo_sft_df():
     return pd.DataFrame(
         {
             "prompt": [
@@ -1113,7 +1157,7 @@ def demo_sft_df():
     )
 
 
-def demo_pairs_df():
+def cell3_2_demo_pairs_df():
     return pd.DataFrame(
         {
             "prompt": [
@@ -1131,7 +1175,7 @@ def demo_pairs_df():
     )
 
 
-def demo_prompts_df():
+def cell5_3_demo_prompts_df():
     return pd.DataFrame(
         {
             "prompt": [
@@ -1252,7 +1296,7 @@ def sign_test_p(wins, losses):
     return min(1.0, 2 * tail)
 
 
-def v1_v2_table():
+def cell4_1_v1_v2_table():
     df = pd.read_csv(results_path("final", "summary.csv"))
     n = 200
     out = pd.DataFrame({"model": df["model"]})
@@ -1292,7 +1336,7 @@ def v1_example(question_id, n_chars=500):
     return ex["question"], pd.DataFrame(rows)
 
 
-def v3_table():
+def cell5_1_v3_table():
     df = pd.read_csv(results_path("final_v3", "summary.csv"))
     out = df[["model", "judge_score", "wins", "ties", "losses"]].copy()
     out["sign_test_p"] = [
@@ -1318,7 +1362,7 @@ def load_log_history(stage, size):
     return pd.DataFrame(json.loads(path.read_text()))
 
 
-def pair_filter_table():
+def cell7_1_pair_filter_table():
     pf = load_train_metrics("sft", "1.5b")["pair_filter"]
     rows = [
         {
@@ -1358,7 +1402,7 @@ def pair_differs_in_one_sentence(row):
     return swapped == rejected and chosen != rejected
 
 
-def pair_examples(examples):
+def cell7_4_pair_examples(examples):
     cols = [
         "question_id",
         "corruption_type",
@@ -1370,7 +1414,31 @@ def pair_examples(examples):
     return examples[cols].reset_index(drop=True)
 
 
-def train_eval_table():
+def cell8_1_plot_training_curves():
+    import matplotlib.pyplot as plt
+
+    panels = [
+        ("sft", "loss", "SFT training loss"),
+        ("dpo", "loss", "DPO training loss"),
+        ("dpo", "rewards/accuracies", "DPO reward accuracy (train)"),
+        ("reward", "accuracy", "Reward model accuracy (train)"),
+    ]
+    fig, axes = plt.subplots(1, 4, figsize=(18, 3.6))
+    for ax, (stage, key, title) in zip(axes, panels):
+        for size in ["0.5b", "1.5b"]:
+            df = load_log_history(stage, size)
+            df = df[df[key].notna()] if key in df else df.iloc[0:0]
+            if "train_runtime" in df:
+                df = df[df["train_runtime"].isna()]
+            ax.plot(df["step"], df[key], label=size, alpha=0.8)
+        ax.set_title(title)
+        ax.set_xlabel("optimizer step")
+        ax.legend()
+    fig.tight_layout()
+    plt.show()
+
+
+def cell8_2_train_eval_table():
     rows = []
     keys = {
         "dpo": ("eval_rewards/accuracies", "eval_loss"),
@@ -1406,30 +1474,6 @@ def train_eval_table():
     return pd.DataFrame(rows).round(3)
 
 
-def plot_training_curves():
-    import matplotlib.pyplot as plt
-
-    panels = [
-        ("sft", "loss", "SFT training loss"),
-        ("dpo", "loss", "DPO training loss"),
-        ("dpo", "rewards/accuracies", "DPO reward accuracy (train)"),
-        ("reward", "accuracy", "Reward model accuracy (train)"),
-    ]
-    fig, axes = plt.subplots(1, 4, figsize=(18, 3.6))
-    for ax, (stage, key, title) in zip(axes, panels):
-        for size in ["0.5b", "1.5b"]:
-            df = load_log_history(stage, size)
-            df = df[df[key].notna()] if key in df else df.iloc[0:0]
-            if "train_runtime" in df:
-                df = df[df["train_runtime"].isna()]
-            ax.plot(df["step"], df[key], label=size, alpha=0.8)
-        ax.set_title(title)
-        ax.set_xlabel("optimizer step")
-        ax.legend()
-    fig.tight_layout()
-    plt.show()
-
-
 def load_v4_summary():
     df = pd.read_csv(results_path("final_v4", "summary.csv"))
     df["model"] = pd.Categorical(df["model"], V4_MODELS, ordered=True)
@@ -1448,7 +1492,7 @@ def model_colors(models):
     return colors
 
 
-def plot_overall_scores(df):
+def cell9_1_plot_overall_scores(df):
     import matplotlib.pyplot as plt
 
     models = df["model"].astype(str)
@@ -1474,7 +1518,7 @@ def plot_overall_scores(df):
     plt.show()
 
 
-def win_tie_loss_table(df):
+def cell9_2_win_tie_loss_table(df):
     sub = df[df["vs_rag_base_wins"].notna()].copy()
     out = pd.DataFrame(
         {
@@ -1489,7 +1533,7 @@ def win_tie_loss_table(df):
     return out.reset_index(drop=True)
 
 
-def plot_win_tie_loss(wtl):
+def cell9_3_plot_win_tie_loss(wtl):
     import matplotlib.pyplot as plt
 
     totals = wtl[["wins", "ties", "losses"]].sum(axis=1)
@@ -1518,7 +1562,7 @@ def plot_win_tie_loss(wtl):
     plt.show()
 
 
-def sub_score_table(df):
+def cell9_4_sub_score_table(df):
     out = pd.DataFrame({"model": df["model"].astype(str)})
     for s in ["overall"] + SUB_SCORES:
         out[s] = [
@@ -1528,7 +1572,7 @@ def sub_score_table(df):
     return out
 
 
-def plot_quiz(df):
+def cell9_5_plot_quiz(df):
     import matplotlib.pyplot as plt
 
     models = df["model"].astype(str)
@@ -1545,7 +1589,7 @@ def plot_quiz(df):
     plt.show()
 
 
-def style_table(df):
+def cell9_6_style_table(df):
     out = df[["model", "disclaimer_rate", "mean_words", "truncated_rate"]].copy()
     out["model"] = out["model"].astype(str)
     out["disclaimer_pct"] = 100 * out.pop("disclaimer_rate")
@@ -1594,7 +1638,7 @@ def overconfident_table(models=V4_MODELS, n=2000, seed=42):
     return pd.DataFrame(rows).round(2)
 
 
-def format_overconfident_table(df):
+def cell10_2_format_overconfident_table(df):
     return pd.DataFrame(
         {
             "model": df["model"],
@@ -1637,7 +1681,7 @@ def v1_v2_overconfident_table():
     ).round(2)
 
 
-def plot_overconfident(df):
+def cell10_3_plot_overconfident(df):
     import matplotlib.pyplot as plt
 
     models = df["model"].astype(str)
@@ -1697,7 +1741,7 @@ def overconfident_term_counts(matches):
     return counts[cols].astype(int)
 
 
-def nli_table(df):
+def cell11_1_nli_table(df):
     out = pd.DataFrame({"model": df["model"].astype(str)})
     out["checked_sentences_per_answer"] = df["nli_candidates_per_answer"]
     out["supported_pct"] = df["nli_supported_pct"]
@@ -1721,7 +1765,7 @@ def load_manual_audit():
     return pd.read_csv(results_path("manual_audit.csv"), keep_default_na=False)
 
 
-def audit_summary(audit):
+def cell11_3_audit_summary(audit):
     rows = []
     for model, sub in audit.groupby("model", sort=False):
         counts = nli_flag_counts(model)
