@@ -64,15 +64,16 @@ print("results folder:", u.RESULTS_DIR)
 # %% [markdown]
 # ## 2. Data and Split
 #
-# - Source: the `Akhil-Theerthala/Personal-Finance-Queries` dataset on
-#   Hugging Face, real questions people asked about their money
+# - Dataset 1, questions and test set: the
+#   `Akhil-Theerthala/Personal-Finance-Queries` dataset on Hugging Face, real
+#   questions people asked about their money
 # - We kept two categories, "Investing & Wealth Building" and "Retirement
 #   Planning", which gives 2,871 questions
 # - We held out 200 questions as a test set with a fixed random seed (42);
 #   no model is trained on them
 # - Finance-Alpaca was considered and rejected: it has too few real advice
 #   questions (most rows are definitions or generic finance text)
-# - v3 and v4 also use rows of
+# - Dataset 2, extra training answers (v3 and v4 only): rows of
 #   `Akhil-Theerthala/Kuvera-PersonalFinance-V2.1` (Apache 2.0)
 #   - Its queries are reworded versions of the same Reddit posts, so a test
 #     question could leak into training through them
@@ -82,11 +83,12 @@ print("results folder:", u.RESULTS_DIR)
 # - SFT data for v3 and v4 is 8,828 examples: 2,671 Reddit training
 #   questions plus 6,157 Kuvera rows
 #
-# | Split | Questions | Used for |
+# |Dataset|Rows|Used for|
 # |---|---|---|
-# | train | 2,671 | building training answers and preference pairs |
-# | test | 200 | every evaluation in this notebook |
-# | total | 2,871 | |
+# |Personal-Finance-Queries train|2,671|training questions (all versions)|
+# |Personal-Finance-Queries test|200|every evaluation in this notebook|
+# |Kuvera-PersonalFinance-V2.1 (filtered)|6,157|extra SFT examples in v3 and v4|
+# |SFT total for v3 and v4|8,828|2,671 + 6,157|
 
 # %% [markdown]
 # ## 3. Version 1: A Keyword Reward and Reward Hacking
