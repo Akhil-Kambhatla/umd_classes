@@ -639,15 +639,21 @@ display(utils.cell9_6_style_table(summary))
 #   the base model
 #   - The v1 and v2 answers were not saved in `results/`, so there is no
 #     corrected rate for them
-# - **The reward model win rate is not saved there**
-#   - `cluster/evaluate.py` wrote it to `eval_summary.csv` on the cluster
-#   - That file was not copied into `results/`, so we do not report a number for
-#     it
+# - `results/final/eval_summary.csv`, written by `cluster/evaluate.py` for base
+#   and v1 only, adds the v1 reward model results:
+#   - `v1_rm_mean_reward`: mean score of the v1 reward model
+#   - `v1_rm_preferred_pct`: share of questions where the v1 reward model
+#     scored that model's answer higher
+#   - Its overconfident rate, length, disclaimer rate and keyword score agree
+#     with `summary.csv`, and the table checks this
 
 # %%
 display(utils.v1_v2_overconfident_table())
 
 # %% [markdown]
+# - v1's own reward model preferred the v1 answers 85.5% of the time, even
+#   though the judge saw no real improvement, which is the reward hacking story
+#   in one number
 # - Overconfident answers: 4 of 200 for the base model, 3 for v1 and 6 for v2
 #   - With so few flags, one or two answers move the rate by a full point
 # - v1 does not show a drop worth the name (2.0% to 1.5%, one answer), and v2 is

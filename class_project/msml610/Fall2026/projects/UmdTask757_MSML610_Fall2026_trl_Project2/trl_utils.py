@@ -2437,17 +2437,44 @@ def cell9_6_style_table(df: pd.DataFrame) -> pd.DataFrame:
 
 def v1_v2_overconfident_table() -> pd.DataFrame:
     """
-    Build the v1 and v2 overconfident table from `results/final/summary.csv`.
+    Build the v1 and v2 overconfident table from `results/final`.
 
     Only the original rule exists here: the v1 and v2 answers were not saved
-    in `results/`.
+    in `results/`. `summary.csv` gives the rates, length and judge results;
+    `eval_summary.csv`, written by `cluster/evaluate.py` for base and v1
+    only, gives the v1 reward model mean reward and the share of questions
+    where it preferred each model's answer. The columns the two files share
+    must agree.
 
-    :return: overconfident rate and count, mean words and judge win and loss
-        rates against the base model
+    :return: overconfident rate and count, mean words, judge win and loss
+        rates against the base model and the v1 reward model results
     """
     df = pd.read_csv(results_path("final", "summary.csv"))
+    ev = pd.read_csv(results_path("final", "eval_summary.csv"))
+    ev["model"] = ev["model"].replace({"dpo": "v1_keyword"})
+    ev = ev.rename(columns={"mean_caution_score": "keyword_caution_score"})
+    shared = [
+        "overconfident_rate",
+        "mean_words",
+        "disclaimer_rate",
+        "keyword_caution_score",
+    ]
+    both = ev.merge(df, on="model", suffixes=("_eval", ""))
+    _dassert(
+        len(both) == len(ev),
+        "eval_summary.csv models %s are not all in summary.csv",
+        ev["model"].tolist(),
+    )
+    for col in shared:
+        mismatch = (both[col + "_eval"] - both[col]).abs() > 1e-9
+        _dassert(
+            not mismatch.any(),
+            "eval_summary.csv and summary.csv disagree on %s for %s",
+            col,
+            both.loc[mismatch, "model"].tolist(),
+        )
     n = 200
-    return pd.DataFrame(
+    out = pd.DataFrame(
         {
             "model": df["model"],
             "overconfident_pct": 100 * df["overconfident_rate"],
@@ -2458,7 +2485,20 @@ def v1_v2_overconfident_table() -> pd.DataFrame:
             "judge_win_pct_vs_base": 100 * df["win_vs_base"],
             "judge_loss_pct_vs_base": 100 * df["loss_vs_base"],
         }
-    ).round(2)
+    )
+    ev = ev.rename(
+        columns={
+            "mean_reward": "v1_rm_mean_reward",
+            "win_rate_vs_other": "v1_rm_preferred_pct",
+        }
+    )
+    ev["v1_rm_preferred_pct"] = 100 * ev["v1_rm_preferred_pct"]
+    out = out.merge(
+        ev[["model", "v1_rm_mean_reward", "v1_rm_preferred_pct"]],
+        on="model",
+        how="left",
+    )
+    return out.round(2)
 
 
 def bootstrap_mean_ci(

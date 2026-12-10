@@ -260,9 +260,9 @@ TRL_NUM_SHARDS=4 sbatch --array=0-3 cluster/v4_write.sbatch
     comparable with v1 and v2
   - disclaimers: `trl_utils.disclaimer_rate`; length: `trl_utils.word_count`
   - `cluster/evaluate.py` adds the reward model win rate of v1 over the base
-    model (`trl_utils.evaluate_answers` and `trl_utils.summarize_eval`); it
-    was written to `eval_summary.csv` on the cluster and not copied into
-    `results/`, so it is not reported
+    model (`trl_utils.evaluate_answers` and `trl_utils.summarize_eval`) in
+    `results/final/eval_summary.csv`: the v1 reward model preferred the v1
+    answer on 85.5% of the 200 test questions
   - `cluster/final_eval.py` reports these for base, v1 and v2 next to an
     OLMo-2-7B judge score (`results/final/summary.csv`)
   - later versions add an LLM judge, a quiz and NLI checks

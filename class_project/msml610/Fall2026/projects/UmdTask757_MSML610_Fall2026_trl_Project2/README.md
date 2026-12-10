@@ -84,9 +84,9 @@ interval (Part 10 of `trl.example.ipynb`):
 
 - v1 and v2 have only the original rate (2.0% base, 1.5% v1, 3.0% v2), since
   their answers were not saved in `results/`
-- The v1 reward model win rate over the base model is not reported:
-  `cluster/evaluate.py` wrote it to `eval_summary.csv` on the cluster, and that
-  file was not copied into `results/`
+- v1's own reward model preferred the v1 answers 85.5% of the time, even
+  though the judge saw no real improvement, which is the reward hacking story
+  in one number (`results/final/eval_summary.csv`)
 - **No drop in overconfident claims**: the base models were already flagged on
   few answers, and tuning did not reduce the rate with either rule; the gap at
   0.5B under the corrected rule (2.5% vs 0.5%) has overlapping intervals

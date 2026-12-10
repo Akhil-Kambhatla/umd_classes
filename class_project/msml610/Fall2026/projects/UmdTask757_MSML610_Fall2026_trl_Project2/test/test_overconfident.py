@@ -42,6 +42,8 @@ def test_v1_v2_overconfident_table():
     df = u.v1_v2_overconfident_table()
     assert df["model"].tolist() == ["base", "v1_keyword", "v2_judge"]
     assert df["overconfident_answers"].tolist() == [4, 3, 6]
+    assert df["v1_rm_preferred_pct"].tolist()[:2] == [14.5, 85.5]
+    assert df["v1_rm_preferred_pct"].isna().tolist() == [False, False, True]
 
 
 def test_corrected_rule_skips_partial_negated_and_match():
